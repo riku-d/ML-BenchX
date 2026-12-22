@@ -126,10 +126,11 @@ funded objectives of the seed grant with sanctioned quarters. Nothing below mark
 | **2 — Profiling** | Health score, missing, imbalance, correlation, per-column flags | **[IMPL]** | — | `services/profile.py`, `services/health.py` |
 | **3 — Glass-box preprocessing** | Impute, encode, scale, detect leakage, split | **[IMPL]** | — | `services/glassbox.py`, `codegen.py` |
 | **3.5 — Plan & Run** | A reviewable per-column plan, and a durable versioned run with artifacts | **[IMPL]** | — | §12. The prerequisite Stage 4 was blocked on |
-| **4 — Meta-learning** | Meta-features, cosine/KNN over experiment history, algorithm ranking | **[PLANNED]** | Jan-27 | Nothing exists. §11 |
-| **5 — Parallel training** | Celery workers: XGBoost, RF, LogReg, SVM, KNN, Decision Tree | **[PLANNED]** | Feb-27 | No Celery, no broker, no worker |
-| **6 — Explainability** | SHAP, beeswarm/bar/waterfall, F1 / ROC-AUC / RMSE | **[PLANNED]** | Mar-27 | No SHAP dependency |
-| **7 — Leaderboard** | Sortable rankings within a run | **[PLANNED]** | Mar-27 | Nothing exists |
+| **4 — Meta-learning** | Meta-features, cosine/KNN over experiment history, algorithm ranking | **[IMPL]** | Jan-27 → *Dec-26* | `services/metalearning.py`, `services/metafeatures.py` |
+| **5 — Parallel training** | RF, LogReg, **Gradient Boosting** (not XGBoost), SVM, KNN, Decision Tree — in threads by default, Celery workers optionally | **[IMPL]** | Feb-27 → *Dec-26* | `services/training.py`, `training_job.py`, `tasks.py`. **Redis itself is unexercised**: only Kombu's filesystem transport has been run |
+| **6 — Explainability** | SHAP, bar summary, F1 / ROC-AUC / RMSE | **[IMPL]** | Mar-27 → *Dec-26* | `services/explainability.py`. Beeswarm and waterfall are not built; the bar summary is |
+| **7 — Leaderboard** | Sortable rankings within a run | **[IMPL]** | Mar-27 → *Dec-26* | `services/results.py`, `PlanReview.tsx` |
+| **Advisory LLM** | Gemini Flash-Lite proposes a target, a task and column intents; all arbitrated against the file | **[IMPL]** | Dec-26 | `services/advisor/`. Off by default. **No live call has been made** — no key on the development machine |
 | **7 — Report & dashboard** | Shared dashboard, run comparison, PDF | **[PLANNED]** | Q3 | Nothing exists; needs accounts |
 | **Accounts & RBAC** | Admin / Data Scientist / Collaborator / Viewer, project membership | **[PLANNED]** | Q3 | `project_id` exists on every table, always `"default"` |
 
@@ -966,10 +967,16 @@ all — a Viewer plainly may not.
 
 ## 11. Stages 4–7 — planned architecture
 
-**Everything in this section is [PLANNED]. None of it exists in this repository.** There
-is no Celery, no broker, no PostgreSQL, no SHAP, no model training and no leaderboard.
-The architecture diagram describes the intended product, not the current one. PRD.md §10
-states the same boundary from the product side.
+**Most of this section has since been built**, between October and December 2026:
+meta-learning, six-model training, SHAP on the winner, the leaderboard, and — not
+anticipated here — an advisory LLM layer. The architecture below is kept as it was
+written so the design intent stays readable next to what was actually built; where the
+two differ, what was built wins and is noted in §12.
+
+Still not built, and not to be written up as though it were: PostgreSQL as the
+experiment store, a real Redis broker (only Kombu's filesystem transport has been run),
+WebSocket status (Server-Sent Events were built instead), the shared dashboard, PDF
+export and accounts.
 
 What has changed is the status of the intent. These are the funded objectives of the seed
 grant, each with a quarter and a budgeted machine: Stage 4 in **Jan-27**, Stage 5 in

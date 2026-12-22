@@ -580,3 +580,116 @@ class ExperimentRecord(TimestampedProjectMixin, Base):
         #: that would let one dataset vote several times in a KNN.
         UniqueConstraint("source", "source_ref", name="uq_experiment_source_ref"),
     )
+
+
+# --------------------------------------------------------------------------------------
+# Training jobs
+# --------------------------------------------------------------------------------------
+#
+# Training six families used to be something that happened inside one HTTP request: the
+# browser asked, waited, and got a leaderboard. That works while the work is seconds
+# long and in this process. Handing the fits to workers breaks both assumptions — the
+# request returns before the work does, and the work happens somewhere that cannot write
+# to the caller's memory — so the job needs a row of its own, and its progress needs
+# somewhere every process can see.
+
+
+class TrainingJob(TimestampedProjectMixin, Base):
+    """One attempt to train the six families against one run."""
+
+    __tablename__ = "training_jobs"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("runs.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+
+    #: ``queued`` | ``running`` | ``succeeded`` | ``failed``. A job that fails keeps its
+    #: row and its reason, like a run does: "it did not work" is information.
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued", index=True)
+
+    #: ``threads`` or ``celery`` — which executor actually ran it, recorded rather than
+    #: inferred from configuration, because configuration changes and this row is
+    #: evidence about a job that already happened.
+    backend: Mapped[str] = mapped_column(String(16), nullable=False, default="threads")
+
+    #: Celery's id for the chord, where there was one. Null on the thread path.
+    dispatch_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    error: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+
+class TrainingEvent(TimestampedProjectMixin, Base):
+    """One thing that happened during a training job, visible to every process.
+
+    Preprocessing progress lives in a ring buffer in memory, which is right for it: it
+    is produced and consumed inside one process, inside one request. Training progress
+    cannot work that way. The six fits happen in worker processes that share no memory
+    with the server holding the browser's connection, so an in-memory buffer there would
+    be written in one process and read in another, which is to say never read.
+
+    A table is the one place every process can already reach, whatever the broker is —
+    and unlike a Redis channel it is still there after a restart, so a job that finished
+    while nobody was watching can still be replayed.
+    """
+
+    __tablename__ = "training_events"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    job_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("training_jobs.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+
+    #: Monotonic within a job, assigned by the writer under the job's row lock, so a
+    #: reader can resume from a sequence number rather than a timestamp.
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    #: The §C1 event, exactly as the stream serves it.
+    event: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+
+    __table_args__ = (
+        UniqueConstraint("job_id", "seq", name="uq_training_event_seq"),
+    )
+
+
+class AdvisorCall(TimestampedProjectMixin, Base):
+    """One consultation of the advisory LLM, kept so it can be audited after the fact.
+
+    Both halves of the exchange are stored. `request_payload` is the whole of what left
+    this machine, which is what makes the privacy rule checkable by someone who was not
+    watching at the time: they can read the row and see for themselves that it holds no
+    data of theirs. `response_payload` and `decisions` together say what was proposed
+    and what was actually done with each proposal, so "the model chose my target" can
+    be confirmed or refuted rather than argued about.
+
+    `error` is Text and is written by `gemini._safe_error`, which strips the API key. No
+    column of this table may ever hold a credential.
+    """
+
+    __tablename__ = "advisor_calls"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    dataset_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("datasets.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    #: SHA-256 of the canonical payload. The cache key, with `model`: the same questions
+    #: about the same file get the same answer rather than a fresh opinion.
+    payload_hash: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+
+    request_payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    response_payload: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    #: The `AdvisorDecision` list: what was proposed, what was adopted, and why not.
+    decisions: Mapped[list[Any]] = mapped_column(JSON, nullable=False, default=list)
+
+    prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    response_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    #: ok | rejected | error | cached
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="ok")
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)

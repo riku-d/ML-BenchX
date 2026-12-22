@@ -3,6 +3,13 @@
 No model and no API call — a four-tier cascade of string matching, tried in order of how
 much confidence each tier deserves. The result is always shown back to the user with a
 way to change it, because a silent wrong guess is worse than an obvious one.
+
+That is still true of this module and is why it is still called on every proposal, with
+the advisory layer on or off. What changed when the advisor shipped is that its answer
+can be *superseded*: `services/advisor/arbitrate.py` may adopt a different column if
+that column passes every check this file's result would have had to pass. The answer
+here is computed regardless and recorded alongside, which is what makes going back to
+it one request rather than a re-analysis.
 """
 
 from __future__ import annotations

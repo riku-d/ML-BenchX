@@ -108,11 +108,11 @@ your file ──▶ ingest ──▶ store ──▶ profile ──▶ SPLIT ─
 3. **Profiles every column** — missing share, cardinality, IQR outliers — plus duplicate
    rows, highly correlated pairs and class imbalance, and scores the file out of 100.
 4. **Guesses the target** from your plain-English goal by string matching — no LLM, no
-   network today. The guess is always shown with a way to change it. A natural-language
-   goal interface backed by Gemini Flash-Lite is funded for **Dec 2026**, under rules that
-   do not change this guarantee: only column names and aggregate statistics are sent,
-   never a data row; string matching stays as the offline fallback; local operation keeps
-   it off entirely.
+   network. The guess is always shown with a way to change it. Since **Dec 2026** an
+   optional advisory layer backed by Gemini Flash-Lite can propose a different one; it
+   is **off unless you switch it on**, string matching runs either way and its answer is
+   always recorded so going back is one click, and what is sent is listed exactly under
+   [The advisory layer](#the-advisory-layer).
 5. **Sets aside 20% of the rows** before anything at all is measured.
 6. **Prepares the columns** — fills gaps, encodes labels, builds calendar features, puts
    numbers on one scale — learning every value from the training rows alone.
@@ -359,6 +359,12 @@ backend/
     services/
       ingest.py              read the file, repair the format, score quality
       target.py              plain-English goal -> column, no LLM (see Deliberate limits)
+      advisor/               the optional Gemini layer; off by default
+        payload.py           the allow-list: the only thing that leaves the machine
+        gemini.py            the only module that opens a socket
+        arbitrate.py         checks every proposal against the real file
+      jobs.py                training as a job: scratch storage and its event log
+      training_job.py        what a training job does, for threads and for Celery
       screening.py           identifier and target-leakage screens
       profile.py             per-column measurements for the dashboard
       health.py              the six dimensions
@@ -390,6 +396,130 @@ of them can be overridden by an environment variable of the same name prefixed
 ```bash
 MLBENCHX_MAX_UPLOAD_BYTES=104857600 ../.venv/bin/python -m uvicorn app.main:app
 ```
+
+### The advisory layer
+
+Off by default. With it on, an LLM is asked what your columns look like they mean, and
+**everything it says is checked against your file before any of it is used**.
+
+```bash
+cp .env.example .env     # then fill in MLBENCHX_GEMINI_API_KEY
+```
+
+`.env` lives at the repository root, is ignored by git, and is read at import by
+`app/config.py` — by the API *and* by the Celery worker, which is the reason it exists:
+they are separate processes, and exporting a key into one shell leaves the other without
+it. A variable already set in the environment beats the file, so a secret manager or a
+systemd unit still wins in production. Environment variables work on their own if you
+prefer them:
+
+```bash
+export MLBENCHX_LLM_ENABLED=1
+export MLBENCHX_GEMINI_API_KEY=...        # read in gemini.py and nowhere else
+```
+
+**What is sent.** One JSON object, built by an allow-list in
+`services/advisor/payload.py`. Nothing reaches it that is not named there:
+
+| | |
+|---|---|
+| the dataset | number of rows, number of columns, the filename's **stem** (never a path), and the goal you typed |
+| every column | name, inferred kind, distinct count, share blank |
+| numeric columns | min, max, mean, std, skew — at four significant figures |
+| narrow categoricals (≤ 20 values) | nothing extra by default; up to **5 category labels** if you switch them on |
+| identifier columns | the name, and that it is one. No statistics, no labels. |
+
+**What is never sent**: a row, an index, a value from a free-text column, a value from
+any column the identifier screen flagged, a date, a file path, anything about you.
+Dates are excluded where numerics are not, because a date column is routinely birth
+dates and a range of them narrows a person.
+
+Category labels are the one item above that would be a value out of your file rather
+than a statistic about it, which is why they are **off**: the grant proposal's rule is
+that only column names and aggregate statistics are transmitted, and a label is neither.
+They help — "male / female" says what a column means in a way "two distinct values"
+cannot — so `MLBENCHX_LLM_SEND_CATEGORY_LABELS=1` turns them on for anyone who decides
+that trade for themselves. With them off the advisor is told they were withheld, so it
+does not mistake `<redacted>` for a real category.
+
+**What the advisor cannot do.** It cannot choose an action the deterministic planner did
+not already offer for that column — a proposal has to land inside that column's own
+alternatives list, so an encoder ruled out by `ONEHOT_MAX_CARDINALITY` stays ruled out.
+It cannot overrule a count: `describe_task` counts distinct values and wins every time.
+It cannot delete anything; `drop` and `leakage_risk` raise a column for your attention.
+It cannot put a number in the health summary that this tool did not compute — one
+invented figure discards the whole paragraph. And it never touches the health **score**,
+which `services/health.py` measures.
+
+Every proposal and its outcome is shown on the plan screen and stored in `advisor_calls`,
+request and response both, so you can read afterwards exactly what left the machine.
+
+```bash
+curl localhost:8000/api/advisor/status
+```
+
+### Training in worker processes
+
+```bash
+# a broker — Redis in a deployment, or the filesystem for a local trial
+export MLBENCHX_BROKER_URL=redis://localhost:6379/0
+export MLBENCHX_RESULT_BACKEND=redis://localhost:6379/1
+export MLBENCHX_TRAINING_BACKEND=celery
+
+cd backend && ../.venv/bin/celery -A app.celery_app.celery worker \
+    --concurrency=3 --loglevel=info -n w1@%h
+```
+
+Threads remain the default and are faster on one machine — see
+[Deliberate limits](#deliberate-limits--and-when-each-one-lifts) for the numbers. The
+leaderboard reports `concurrency`, which carries the window the fits occupied, the
+executor's own overhead, and the overlap actually observed, so neither path has to be
+taken on trust.
+
+### Watching work as it happens
+
+Two Server-Sent Events streams. Both replay from the start for a late subscriber, honour
+`Last-Event-ID`, and always close with a terminal event.
+
+| endpoint | carries |
+|---|---|
+| `GET /api/runs/{run_id}/stream` | preprocessing: every column decision, the split, the checks, each artifact |
+| `GET /api/progress/{stream_id}` | the same, for a run watched by a token sent with `POST /api/plans/{id}/run` |
+| `GET /api/training-jobs/{job_id}/stream` | training: each family queued, fitted and scored |
+
+Every event names a measured fact. Nothing on either stream advances on a timer.
+
+### Settings
+
+Every constant in `app/config.py` can be overridden by an environment variable of the
+same name prefixed `MLBENCHX_`, set in the environment or in `.env` at the repository
+root. There are 72 of them; `.env.example` lists the ones an operator actually sets and
+points at `config.py` for the rest, each of which carries the reasoning for its value at
+its definition. The file is not read while the tests run, so the suite tests the code's
+defaults rather than whatever is on one machine.
+
+### Settings added since October
+
+All of these take the `MLBENCHX_` prefix like the rest.
+
+| variable | default | what it does |
+|---|---|---|
+| `LLM_ENABLED` | `0` | consult the advisory layer at all |
+| `GEMINI_API_KEY` | — | read only in `gemini.py`; never logged, stored or returned |
+| `LLM_MODEL` | `gemini-flash-lite-latest` | which model to ask |
+| `LLM_TIMEOUT_SECONDS` | `20` | before falling back to the measured answer |
+| `LLM_MIN_CONFIDENCE` | `0.6` | floor below which a proposed target is refused |
+| `LLM_MAX_CALLS_PER_DATASET` | `3` | ceiling per dataset; cache hits do not count |
+| `LLM_SEND_CATEGORY_LABELS` | `0` | whether up to five category labels may be sent |
+| `LLM_CACHE_ENABLED` | `1` | reuse the answer for an identical question — this is what keeps plans reproducible |
+| `TRAINING_BACKEND` | `threads` | `threads` or `celery` |
+| `TRAINING_CONCURRENCY` | `3` | families fitted at once |
+| `BROKER_URL` | `redis://localhost:6379/0` | Celery broker |
+| `RESULT_BACKEND` | `redis://localhost:6379/1` | Celery results |
+| `CELERY_TASK_TIME_LIMIT` | `900` | hard limit on one family's fit |
+| `PROGRESS_BUFFER` | `500` | events kept per stream for replay |
+| `PROGRESS_STREAM_TIMEOUT_SECONDS` | `300` | before an idle stream is closed |
+| `PROGRESS_HEARTBEAT_SECONDS` | `15` | keep-alive on an open stream |
 
 ### Design notes
 
@@ -424,17 +554,26 @@ Heritage Institute of Technology) and the **Project I semester report**
 `DSC3295-23-27-T15_Sem;colon_report1.pdf`. Month-by-month delivery and cost:
 [docs/EXECUTION_PLAN_OCT26_MAR27.md](docs/EXECUTION_PLAN_OCT26_MAR27.md).
 
-There is no authentication and no model training. Every table carries a `project_id`
-that is always `"default"` — the column exists so that adding accounts later is a
-migration rather than a redesign, and that is exactly what happens in **Q3 (Apr–Jun
-2027)**: four roles — Admin, Data Scientist, Collaborator, Viewer — a shared experiment
-dashboard, and PDF export. Model training arrives sooner, in **Feb 2027**.
+There is no authentication. Every table carries a `project_id` that is always
+`"default"` — the column exists so that adding accounts later is a migration rather than
+a redesign, and that is exactly what happens in **Q3 (Apr–Jun 2027)**: four roles —
+Admin, Data Scientist, Collaborator, Viewer — a shared experiment dashboard, and PDF
+export.
+
+Model training has shipped: six families, a measured baseline, SHAP where the model
+admits it, and a recommendation.
 
 Compiling is synchronous. A pipeline on the file sizes this accepts finishes in about a
 second, and a job queue would be machinery with nothing to do. That stays true for
-preprocessing. Training six algorithms in parallel is a different workload — memory-bound
-and long-running — and gets a queue of its own: Celery over Redis on a separate worker
-server, **Feb 2027**.
+preprocessing.
+
+Training has a queue — Celery, since **Dec 2026** — but it is not the default, and the
+reason is measured rather than assumed. On 28,728 rows this machine fits six families in
+**7.1s** with threads and **9.3s** with three Celery workers; the difference is broker
+overhead. What the queue buys is that the work leaves the web process, that a job
+survives a restart, and that it can run on more than one machine. Set
+`MLBENCHX_TRAINING_BACKEND=celery` when you want those; leave it alone when you want it
+fast on one box.
 
 Uploads and fitted pipelines are written to the local filesystem through
 `StorageBackend`. `LocalStorage` is the only implementation; the interface exists so the

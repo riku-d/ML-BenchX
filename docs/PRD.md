@@ -182,7 +182,7 @@ question. Nothing below may be described as existing until it does.
 |---|---|---|
 | PostgreSQL and object storage (R2) as the stores | 1 | Nov-26 |
 | Containerised execution sandbox (Linux) | 1 | Nov-26 |
-| Natural-language goal interface (Gemini Flash-Lite, metadata only) | 1 | Dec-26 |
+| Natural-language goal interface (Gemini Flash-Lite, metadata only) | 1 | Dec-26 — *shipped, off by default; no live call made yet* |
 | Polynomial features with VIF filtering, PCA, cyclical datetime encoding | 1 | Dec-26 |
 | Meta-learning: meta-features, experiment history, cosine/KNN ranking | 2 | Jan-27 |
 | Model training — Celery, Redis, six algorithms, WebSocket status | 3 | Feb-27 |
@@ -341,8 +341,8 @@ Design in [Design.md](Design.md) §12; verification in [AUDIT.md](AUDIT.md) §8.
 | NFR-015 | Memory | The upload cap bounds the frame size; the sandbox has a memory watchdog at `EXECUTION_MEMORY_BYTES` (2 GB) | `executor.py`; `test_executor.py` | Met for executed code; no measured ceiling for the API process |
 | NFR-016 | Accessibility | `prefers-reduced-motion` is honoured; the layout is verified at 375, 768 and 1440 px with no horizontal overflow | Manual, per README | Claimed; not automatically tested |
 | NFR-018 | Meta-learning accuracy | The recommendation engine identifies the best-performing algorithm family on ≥ 80 % of unseen UCI/Kaggle benchmark datasets. The evaluation subset must be held out of the seeded corpus, never scored on records that seeded it | Benchmark harness over the held-out subset | **Not yet applicable.** Engine lands Jan-27; first reading Mar-27; formal validation Q4 |
-| NFR-019 | End-to-end latency | Upload → profiling → preprocessing → training of six models → SHAP completes within **3 minutes** for a 10 MB dataset of ~50 columns | Extends `tests/test_performance.py` once Stage 5 exists | **Not yet applicable.** Ingest → preprocess is already 1.92 s of the budget (NFR-014); first full reading Mar-27 |
-| NFR-020 | Concurrency stability | The task queue sustains ≥ 5 simultaneous training sessions with no crashes and no failed tasks | Load test against the deployed worker tier | **Not yet applicable.** Bounded queue lands Feb-27; validation Q4 |
+| NFR-019 | End-to-end latency | Upload → profiling → preprocessing → training of six models → SHAP completes within **3 minutes** for a 10 MB dataset of ~50 columns | Extends `tests/test_performance.py` once Stage 5 exists | **Met, measured Dec-26.** 10.5 MB, 35,910 × 50, on the development MacBook Air: upload and profile 1.75 s, plan 2.76 s, preprocess 2.76 s, six models and SHAP 7.10 s — **14.37 s total** against a 180 s budget. One reading on one machine, not a benchmark; re-read on the target hardware |
+| NFR-020 | Concurrency stability | The task queue sustains ≥ 5 simultaneous training sessions with no crashes and no failed tasks | Load test against the deployed worker tier | **Not yet measured.** The queue shipped Dec-26 and has run single jobs against three worker processes; no concurrent-session load test has been run, and none against Redis. Validation Q4 |
 | NFR-021 | Model validity | Generated models score within 5 % F1 of hand-written scikit-learn baselines on the same split | Comparison harness over the existing sanity baseline | **Not yet applicable.** Lands with Stage 5; first reading Mar-27 |
 | NFR-017 | Browser reachability | Every HTTP method the API routes must survive a CORS preflight from the development origin, and no other origin may be allowed. The interface and the API are different origins in development, so a method the policy omits is not a stricter policy — it is a route the product cannot use | `test_api.py::test_every_method_the_api_uses_survives_a_preflight` (parametrised from the OpenAPI document), `test_an_origin_the_app_does_not_serve_is_still_refused` | **Met — fixed in this audit.** `PUT` was omitted while two workspace routes used it |
 
@@ -624,16 +624,26 @@ of the product.
 
 ## 10. Roadmap — Stages 4–7, as sanctioned
 
-**None of the following is implemented.** No Celery, no Redis, no PostgreSQL experiment
-history, no SHAP, no model training and no leaderboard exists in this repository, and
-nothing here may be written up as though it does. What has changed since version 1.1 is
-that these are no longer speculative: they are the funded objectives of the seed grant,
-each with a quarter and a budgeted machine.
+**Much of the following now exists, ahead of the dates below.** Stages 4–7 shipped
+between October and December 2026: meta-learning and the recommendation, six-model
+training, SHAP on the winner, and the leaderboard. Celery shipped in December 2026 as an
+optional executor; threads remain the default and are faster on one machine. The
+advisory Gemini layer shipped in the same month, off by default.
+
+What has **not** shipped, and may not be written up as though it has: Redis exercised as
+a real broker (the parallel path has only been run against Kombu's filesystem transport
+on a developer machine), PostgreSQL as the experiment store, WebSocket status (Server-
+Sent Events were used instead — see the stream endpoints in `README.md`), XGBoost (the
+six families are Logistic Regression, Random Forest, Gradient Boosting, SVM (RBF), KNN
+and Decision Tree), the shared dashboard, PDF export and accounts.
+
+The `Lands` column below is the sanctioned date, kept as written so the grant record
+stays legible. Where something arrived earlier it is marked in place.
 
 | Stage | Objective | Capability | Lands | Depends on |
 |---|---|---|---|---|
 | **4 — Meta-learning** | 2 | Meta-features (`n_rows`, `n_cols`, `n_numerical`, `n_categorical`, sparsity, imbalance ratio, mean absolute correlation, target type); cosine similarity and KNN against a pre-populated history of 50–100 Kaggle/UCI/OpenML records; ranked algorithms with a plain-English rationale | **Jan-27** | The versioned run object and `schema.json` — **already built** (§2.4). The corpus is generated once on burst compute from OpenML benchmark runs |
-| **5 — Parallel training** | 3 | Logistic Regression, Random Forest, XGBoost, SVM (RBF), KNN and Decision Tree as independent Celery tasks over Redis; macro F1, ROC-AUC, precision, recall and confusion matrix for classification, RMSE/MAE/R² for regression; status pushed over WebSocket | **Feb-27** | A broker, and a fitted-pipeline artefact loadable by a worker without importing the web app |
+| **5 — Parallel training** | 3 | Logistic Regression, Random Forest, **Gradient Boosting** (not XGBoost), SVM (RBF), KNN and Decision Tree as independent Celery tasks; macro F1, ROC-AUC, precision, recall and confusion matrix for classification, RMSE/MAE/R² for regression; status pushed over **Server-Sent Events** (not WebSocket — the stream is one-way) | **Feb-27** — *shipped Dec-26; Redis itself still unexercised* | A broker, and a fitted-pipeline artefact loadable by a worker without importing the web app |
 | **6 — Explainability** | 3 | SHAP on the top model — beeswarm and bar summaries, per-prediction waterfall, subsampled to 1,000 rows with the sampling stated | **Mar-27** | Stage 5, and the feature map this release already produces |
 | **7 — Leaderboard** | 3 | Sortable model rankings within a run | **Mar-27** | Stages 4–6 |
 | **7 — Report & dashboard** | 4 | Shared experiment dashboard, run comparison, downloadable PDF | **Q3** | Stage 7 leaderboard, and accounts |

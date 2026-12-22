@@ -374,6 +374,16 @@ export type ColumnPlan = {
   stats: Record<string, number | string>;
   alternatives: PlanAction[];
   overridden: boolean;
+  /** Where this column's action came from. `measured` means the deterministic planner
+   *  decided it from this column's own statistics — the default, and what every column
+   *  says when the advisory layer is off. `advised` means an advisory proposal was
+   *  checked against this column's alternatives and adopted. `overridden` means the
+   *  person reading this changed it, which outranks both. */
+  provenance: "measured" | "advised" | "overridden";
+  /** The advisor's own sentence about this column, kept apart from `reason` because
+   *  `reason` is derived from the measurements and this is not. Present when the
+   *  advisor said something, whether or not it changed anything. */
+  advisor_reason: string | null;
   warning: PlanWarning | null;
   add_indicator: boolean;
   rare_categories: string[];
@@ -418,6 +428,76 @@ export type Plan = {
   /** Which actions each kind of column may take. Sent with the plan so the dropdowns
    *  cannot offer something the backend would refuse. */
   actions_for_kind: Record<string, PlanAction[]>;
+  /** What the advisory layer contributed. Always present; `used: false` means every
+   *  decision in this plan was measured, which is also what it says when the layer is
+   *  switched off or could not be reached. */
+  advisor: AdvisorBlock | null;
+};
+
+/** One proposal the advisor made, and what was done with it.
+ *
+ *  `agreed` and `adopted` are deliberately different: `agreed` means the advisor said
+ *  what the measurement already said and changed nothing, `adopted` means its advice
+ *  actually altered the plan. Collapsing them would make the layer look useful every
+ *  time it was merely switched on. */
+export type AdvisorDecision = {
+  /** What was being decided: `target`, `task`, `health_narrative`, `warnings`, or
+   *  `column:<name>` for one column. */
+  field: string;
+  proposed: unknown;
+  adopted: unknown;
+  outcome: "adopted" | "rejected" | "unavailable" | "agreed";
+  /** Why this outcome, in our words — and for a rejection, the named threshold that
+   *  ruled it out, so a reader can find where that decision lives. */
+  reason: string;
+  /** The advisor's own sentence, never merged with ours. */
+  advisor_reason: string;
+};
+
+export type AdvisorBlock = {
+  /** Whether the layer could be consulted at all: switched on, with a key, with the
+   *  client library installed. */
+  available: boolean;
+  /** Whether anything it said survived arbitration and is reflected in this plan. */
+  used: boolean;
+  /** Written for the plan screen when `used` is false: why not, in a sentence that
+   *  makes clear nothing is broken. */
+  reason: string;
+  model: string;
+  /** True when this answer came from the one already on file for this exact dataset
+   *  and question, which is what keeps the plan reproducible. */
+  cached: boolean;
+  latency_ms: number;
+  tokens: { prompt: number; response: number };
+  /** A paragraph about the health report, kept only if every number in it was one we
+   *  computed and every column it names exists. */
+  narrative: string;
+  /** The advisor's own warnings, never merged into the plan's measured ones. */
+  warnings: string[];
+  /** Columns it raised for attention. Suggestions — nothing was removed on this. */
+  flagged: Record<string, string>;
+  decisions: AdvisorDecision[];
+  /** Set by the dismiss route when the reader went back to the measured target. */
+  dismissed?: boolean;
+  target?: {
+    /** What `detect_target` chose. Always computed, so going back is one click. */
+    deterministic: string;
+    adopted: string;
+    proposed: string | null;
+  };
+  task?: { deterministic: string; adopted: string; proposed: string | null };
+};
+
+/** Whether the advisory layer is usable, and what it has cost. Never carries the key
+ *  or anything derived from it. */
+export type AdvisorStatus = {
+  available: boolean;
+  enabled: boolean;
+  model: string;
+  reason: string;
+  calls: number;
+  cache_hits: number;
+  errors: number;
 };
 
 export type DriftFeature = {
@@ -526,6 +606,12 @@ export type Leaderboard = {
     submitted: number;
     max_observed_overlap: number;
     wall_clock_ms: number;
+    /** From the first fit starting to the last one ending — the window the fits
+     *  occupied, and the only span comparable with `summed_model_ms`. */
+    fit_window_ms: number;
+    /** What the executor itself cost: queueing, dispatch, assembly. Reported beside
+     *  the speedup rather than folded into it. */
+    overhead_ms: number;
     summed_model_ms: number;
     speedup_vs_serial: number | null;
     executor: string;
@@ -751,8 +837,12 @@ export const api = {
     options?: Partial<PlanOptions>,
   ) => request<Plan>(`/api/plans/${planId}`, put({ columns, options: options ?? null })),
 
-  runPlan: (planId: string) =>
-    request<Run>(`/api/plans/${planId}/run`, { method: "POST" }),
+  runPlan: (planId: string, stream?: string) =>
+    request<Run>(`/api/plans/${planId}/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stream: stream ?? null }),
+    }),
 
   listRuns: (datasetId: string) =>
     request<{ dataset_id: string; runs: Run[] }>(`/api/datasets/${datasetId}/runs`),
@@ -766,10 +856,19 @@ export const api = {
 
   // --- training, explainability and the recommendation ------------------------------
   //
-  // `trainRun` is a long POST, not a job submission: the backend trains synchronously
-  // and returns the leaderboard. On the bundled sample that is about a second; on a
-  // large file it is minutes, and the caller is expected to show a pending state rather
-  // than to poll.
+  // Two ways to train, and they are not alternatives so much as different answers to
+  // "when do I find out".
+  //
+  // `trainRun` is a long POST: the backend trains synchronously and returns the
+  // leaderboard. About a second on the bundled sample, minutes on a large file, and
+  // the caller shows a pending state throughout. It is unchanged and still supported.
+  //
+  // `startTrainingJob` returns as soon as the work is under way and reports the six
+  // fits on a stream, which is what the plan screen uses — a job also survives a
+  // server restart and can run in worker processes. Measured on this machine, worker
+  // processes are *slower* than threads (broker overhead), so the job path is about
+  // visibility and durability rather than speed; see `concurrency` on the leaderboard,
+  // which reports the executor's own cost separately from the fitting.
 
   trainRun: (runId: string) =>
     request<Leaderboard>(`/api/runs/${runId}/train`, { method: "POST" }),
@@ -849,4 +948,240 @@ export const api = {
   },
 
   downloadUrl: (id: string, what: string) => `/api/workspaces/${id}/download/${what}`,
+
+  /** Start training as a job. Returns as soon as the work is under way, not when the
+   *  leaderboard is ready. `backend` omitted uses the server's configured default. */
+  startTrainingJob: (runId: string, backend?: string) =>
+    request<TrainingJob>(`/api/runs/${runId}/training-jobs`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ backend: backend ?? null }),
+    }),
+
+  /** Whether the advisor is on, and what it has done. Safe to call at any time. */
+  advisorStatus: () => request<AdvisorStatus>("/api/advisor/status"),
+
+  /** Go back to the target measured from the file, and stop re-offering the advice.
+   *  Writes a new plan version, so taking the advice again is still in the history. */
+  dismissAdvice: (datasetId: string) =>
+    request<Plan>(`/api/datasets/${datasetId}/advisor/dismiss`, { method: "POST" }),
+
+  readTrainingJob: (jobId: string) =>
+    request<TrainingJob>(`/api/training-jobs/${jobId}`),
+
+  listTrainingJobs: (runId: string) =>
+    request<{ run_id: string; jobs: TrainingJob[] }>(`/api/runs/${runId}/training-jobs`),
 };
+
+// ---------------------------------------------------------------------------------
+// Watching a run happen
+// ---------------------------------------------------------------------------------
+
+/** The phases a preprocessing run reports. Mirrors `app.progress.PREPROCESS_PHASES`. */
+export type RunPhase =
+  | "run"
+  | "repair"
+  | "split"
+  | "impute"
+  | "encode"
+  | "derive"
+  | "drop"
+  | "keep"
+  | "fit"
+  | "check"
+  | "verify"
+  | "assemble";
+
+/**
+ * One thing that happened during a run, as it happened.
+ *
+ * `fact` is the server's own sentence, derived from the data — the same string the step
+ * log shows afterwards. Nothing in the interface should rewrite it, summarise it, or
+ * substitute a friendlier phrasing: the whole value of showing the work is that what
+ * scrolls past during the run and what is on record afterwards are one text.
+ *
+ * Named `RunProgressEvent` rather than `ProgressEvent` because the DOM already has one.
+ */
+export interface RunProgressEvent {
+  seq: number;
+  at: number;
+  scope: "preprocess" | "train";
+  phase: RunPhase;
+  subject: string;
+  state: "started" | "finished" | "skipped" | "failed";
+  fact: string;
+  evidence: Record<string, unknown>;
+  /** Where the run is in the column list, when the event is about a column. */
+  progress: { done: number; total: number } | null;
+}
+
+/** A token naming a stream before the run that fills it exists. */
+export function progressToken(): string {
+  return `w${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`;
+}
+
+/**
+ * Watch a stream, and call `onEvent` for each thing that happens.
+ *
+ * Returns a function that stops watching. Two details worth knowing:
+ *
+ * `EventSource` reconnects on its own and sends `Last-Event-ID`, so a dropped
+ * connection resumes rather than replaying — the server honours it. But it also
+ * reconnects after the server closes the stream deliberately at the end of a run,
+ * which would reopen a finished stream forever; so the terminal event closes it from
+ * this side, and `onDone` fires exactly once.
+ *
+ * Nothing here retries a run or infers one failed. A stream that stops saying anything
+ * means the transport stopped, not that the work did, and the run resource is the
+ * authority on what happened.
+ */
+// ---------------------------------------------------------------------------------
+// Training jobs
+// ---------------------------------------------------------------------------------
+
+/** One attempt to train the six families. */
+export type TrainingJob = {
+  id: string;
+  run_id: string;
+  status: "queued" | "running" | "succeeded" | "failed";
+  /** Which executor ran it — recorded, not inferred from configuration. */
+  backend: string;
+  dispatch_id: string | null;
+  created_at: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  duration_ms: number;
+  error: { type: string; message: string } | null;
+};
+
+/** The phases a training job reports. Mirrors `app.services.jobs.TRAIN_PHASES`. */
+export type TrainPhase =
+  | "job"
+  | "queued"
+  | "fit"
+  | "score"
+  | "baseline"
+  | "assemble"
+  | "explain";
+
+/**
+ * One thing that happened during a training job.
+ *
+ * The same shape as `RunProgressEvent` — same fields, same meanings — so one renderer
+ * can read a preprocessing run and a training job without knowing which it has.
+ * `scope` is what tells them apart.
+ */
+export interface TrainProgressEvent extends Omit<RunProgressEvent, "scope" | "phase"> {
+  scope: "train";
+  phase: TrainPhase;
+}
+
+export function watchProgress(
+  streamId: string,
+  handlers: {
+    onEvent: (event: RunProgressEvent) => void;
+    onDone?: (last: RunProgressEvent | null) => void;
+    onError?: () => void;
+  },
+  byRunId = false,
+): () => void {
+  const path = byRunId
+    ? `/api/runs/${streamId}/stream`
+    : `/api/progress/${streamId}`;
+  const source = new EventSource(path);
+  let finished = false;
+  let last: RunProgressEvent | null = null;
+
+  const stop = () => {
+    if (finished) return;
+    finished = true;
+    source.close();
+  };
+
+  source.addEventListener("progress", (message) => {
+    let event: RunProgressEvent;
+    try {
+      event = JSON.parse((message as MessageEvent<string>).data) as RunProgressEvent;
+    } catch {
+      return;
+    }
+    last = event;
+    handlers.onEvent(event);
+    if (event.phase === "run" && (event.state === "finished" || event.state === "failed")) {
+      stop();
+      handlers.onDone?.(event);
+    }
+  });
+
+  source.addEventListener("error", () => {
+    // EventSource reports a closed connection as an error, including the clean close
+    // that follows a run's last event. Only an error before the terminal event is one.
+    if (finished) return;
+    if (source.readyState === EventSource.CLOSED) {
+      stop();
+      handlers.onError?.();
+    }
+  });
+
+  return () => {
+    const wasFinished = finished;
+    stop();
+    if (!wasFinished) handlers.onDone?.(last);
+  };
+}
+
+
+/**
+ * Watch a training job, and call `onEvent` for each thing that happens.
+ *
+ * The same contract as `watchProgress`, against the job's own stream. Kept separate
+ * only because the path differs; the events are the same shape and the terminal rule
+ * is the same — `phase: "job"` with a `finished` or `failed` state ends it.
+ */
+export function watchTrainingJob(
+  jobId: string,
+  handlers: {
+    onEvent: (event: TrainProgressEvent) => void;
+    onDone?: (last: TrainProgressEvent | null) => void;
+    onError?: () => void;
+  },
+): () => void {
+  const source = new EventSource(`/api/training-jobs/${jobId}/stream`);
+  let finished = false;
+  let last: TrainProgressEvent | null = null;
+
+  const stop = () => {
+    if (finished) return;
+    finished = true;
+    source.close();
+  };
+
+  source.addEventListener("progress", (message) => {
+    let event: TrainProgressEvent;
+    try {
+      event = JSON.parse((message as MessageEvent<string>).data) as TrainProgressEvent;
+    } catch {
+      return;
+    }
+    last = event;
+    handlers.onEvent(event);
+    if (event.phase === "job" && (event.state === "finished" || event.state === "failed")) {
+      stop();
+      handlers.onDone?.(event);
+    }
+  });
+
+  source.addEventListener("error", () => {
+    if (finished) return;
+    if (source.readyState === EventSource.CLOSED) {
+      stop();
+      handlers.onError?.();
+    }
+  });
+
+  return () => {
+    const wasFinished = finished;
+    stop();
+    if (!wasFinished) handlers.onDone?.(last);
+  };
+}

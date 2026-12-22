@@ -48,3 +48,36 @@ psycopg[binary]==3.2.12
 
 # --- process isolation ----------------------------------------------------------------
 psutil==7.2.1            # memory watchdog; macOS refuses to lower RLIMIT_AS
+
+# --- distributed training -------------------------------------------------------------
+# Celery fits the six families in worker processes instead of threads. Measured on this
+# machine it is *not* faster — on 28,728 rows it finished in 9.3s against the thread
+# pool's 7.1s, the difference being broker overhead — and that is not what it buys. It
+# buys the work leaving the web process, so a long job neither holds a request open nor
+# competes with the server for the GIL; a job that survives a restart; and the option of
+# more than one machine. Threads remain the default (config.TRAINING_BACKEND), because
+# the application must work where none of this is installed.
+celery==5.7.0
+redis==8.2.1             # the broker and result backend a deployment uses
+
+# --- the advisory LLM layer -----------------------------------------------------------
+# Google's current SDK. The deprecated `google-generativeai` is a different package with
+# a different import path; this is the one still receiving work. Pinned exactly, like
+# everything else here, because the advisor's request shape — response_schema,
+# temperature 0, the http_options timeout — is the SDK's surface and a minor release
+# that moves it would change what the model is asked without anyone editing a prompt.
+#
+# Optional at runtime, not at install: `gemini.available()` reports the advisor
+# unavailable if the import fails, and every decision stays measured. Apache-2.0.
+google-genai==3.12.0
+
+# --- reading the .env file ------------------------------------------------------------
+# One settings file at the repository root, so the API and the worker read one source
+# rather than each depending on someone having exported the same variables into two
+# shells. Already present transitively; declared here because `app/config.py` imports it
+# by name, and a dependency you rely on is one you pin.
+#
+# Optional at runtime, not at install: if the import fails, `config.py` falls back to
+# environment variables alone. The file never overrides a variable already set, so
+# systemd, Docker or a secret manager still wins in production. BSD-3-Clause.
+python-dotenv==1.2.2

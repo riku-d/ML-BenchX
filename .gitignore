@@ -24,3 +24,12 @@ skills-lock.json
 .playwright-mcp
 .claude
 docs
+project_report
+
+
+# Local secrets. Nothing loads these automatically — see README "Settings added
+# since October" — but an .env holding MLBENCHX_GEMINI_API_KEY must never be
+# committable, so it is ignored whether or not anything reads it.
+.env
+.env.*
+.env.example

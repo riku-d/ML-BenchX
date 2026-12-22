@@ -320,7 +320,7 @@ export function Landing({ onStart }: { onStart: () => void }) {
               </Button>
             </div>
             <p className="mt-4 flex items-center gap-1.5 text-[13px] text-faint">
-              <Shield size={12} /> Runs locally. Your data never leaves your machine.
+              <Shield size={12} /> Runs locally. Your rows never leave your machine.
             </p>
           </Reveal>
 
@@ -669,7 +669,7 @@ export function Landing({ onStart }: { onStart: () => void }) {
             Glass-box preprocessing for tabular data.
           </span>
           <span className="ml-auto font-mono text-[11.5px] text-faint">
-            Runs locally · No account · No telemetry
+            Runs locally · No account · No telemetry · Your rows stay here
           </span>
         </div>
       </footer>

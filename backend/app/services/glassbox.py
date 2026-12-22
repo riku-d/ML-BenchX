@@ -39,6 +39,15 @@ I4 — Fully deterministic.
     learned table is emitted in a sorted, stable order. Identical input therefore
     produces a byte-identical log.
 
+    This still describes *this module*, which is pure and takes no transport. Since the
+    advisory layer shipped, the boundary is worth stating precisely: an advisor may
+    re-rank the options `build_plan` produced, through
+    `services/advisor/arbitrate.py`, and may never introduce one it did not produce.
+    Nothing in this file is reached by that; it is given a profile and returns a plan,
+    and the arbitration happens after it has finished. The byte-identical guarantee is
+    therefore unchanged for a given profile, and the advisory layer keeps its own
+    determinism by caching on a content hash rather than by asking twice.
+
 Design note — two encoders for crowded categoricals, and why frequency is the default.
     :class:`FrequencyEncoder` replaces each value by how often it occurs in the training
     rows. It never reads ``y``, so it cannot leak under any circumstances, and that is

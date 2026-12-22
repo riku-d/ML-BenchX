@@ -27,17 +27,22 @@ from __future__ import annotations
 
 import io
 import json
+import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable, Sequence
 
 import joblib
 import pandas as pd
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import progress
+from app.services import advisor
+from app.services.health import assess
 from app.db import Dataset, Plan, Run
 from app.plan import GlobalOptions, PreprocessingPlan, propose
+from app.services.glassbox import profile_frame
 from app.runner import RunResult, execute
 from app.services.ingest import IngestResult
 from app.services.screening import identifier_screen, target_leakage_screen
@@ -139,6 +144,103 @@ def propose_for_dataset(
         )
     except ValueError as exc:
         raise PlanningError(str(exc)) from exc
+
+
+def propose_with_advice(
+    ingested: IngestResult,
+    session: Session,
+    *,
+    dataset_id: str,
+    goal: str = "",
+    target: str | None = None,
+    options: GlobalOptions | None = None,
+    filename: str = "",
+    transport: Callable[[dict[str, Any]], Any] | None = None,
+) -> tuple[PreprocessingPlan, dict[str, Any]]:
+    """Propose a plan, then let the advisory layer have its say about it.
+
+    The deterministic plan is built **first and in full**, exactly as
+    :func:`propose_for_dataset` builds it. Only then is the advisor consulted, and only
+    its surviving proposals are applied on top. That ordering is the whole design: at
+    every moment there is a complete, defensible plan, and the advisory layer can only
+    ever modify one — never be the thing that produces one. If this function's second
+    half were deleted the product would still work.
+
+    Returns the plan and the ``advisor`` block for the plan view. The block is always
+    present and always truthful about whether anything was used.
+    """
+    plan = propose_for_dataset(ingested, goal=goal, target=target, options=options)
+    deterministic_target = plan.target
+
+    advice = advisor.advise_dataset(
+        session,
+        dataset_id=dataset_id,
+        frame=ingested.frame,
+        profiles=profile_frame(ingested.frame),
+        plan=plan,
+        deterministic_target=deterministic_target,
+        explicit_target=target,
+        goal=goal,
+        filename=filename,
+        health=dict(assess(ingested.frame, deterministic_target)),
+        transport=transport,
+    )
+
+    summary = advice.summary()
+    summary["target"] = {
+        "deterministic": deterministic_target,
+        "adopted": plan.target,
+        "proposed": None,
+    }
+
+    if not advice.used or advice.arbitration is None:
+        plan.advisor = summary
+        return plan, summary
+
+    decided = advice.arbitration
+    proposed_target = next(
+        (d.proposed for d in decided.decisions if d.field == "target"), None
+    )
+    summary["target"]["proposed"] = proposed_target
+
+    # A different target means a different problem, so the plan is rebuilt around it
+    # rather than patched. Patching would leave the old target sitting in the features
+    # and the new one scaled like one.
+    if decided.target != plan.target:
+        plan = propose_for_dataset(
+            ingested, goal=goal, target=decided.target, options=options
+        )
+        summary["target"]["adopted"] = plan.target
+
+    # Surviving column intents, each labelled so the interface can show where it came
+    # from. `override` is deliberately not used: it marks a column as the *user's*
+    # decision, and this is not that.
+    for name, (action, sentence) in decided.column_intents.items():
+        column = plan.for_column(name)
+        if column is None or column.action == action:
+            # Recorded even when it changes nothing, so "the advisor agreed" is visible.
+            if column is not None and sentence:
+                column.advisor_reason = sentence
+            continue
+        column.action = action  # type: ignore[assignment]
+        column.provenance = "advised"
+        column.advisor_reason = sentence
+
+    # Flags raise a column's prominence and nothing more. Nothing is dropped here.
+    for name, sentence in decided.flagged.items():
+        column = plan.for_column(name)
+        if column is not None and not column.advisor_reason:
+            column.advisor_reason = sentence
+
+    summary["task"] = {
+        "deterministic": plan.task,
+        "adopted": plan.task,
+        "proposed": next(
+            (d.proposed for d in decided.decisions if d.field == "task"), None
+        ),
+    }
+    plan.advisor = summary
+    return plan, summary
 
 
 # --------------------------------------------------------------------------------------
@@ -322,12 +424,22 @@ def _script_for(result: RunResult, ingested: IngestResult | None) -> bytes:
 
 
 def _write_artifacts(
-    run_id: str, result: RunResult, ingested: IngestResult | None = None
+    run_id: str,
+    result: RunResult,
+    ingested: IngestResult | None = None,
+    streams: Sequence[str] = (),
 ) -> dict[str, str]:
     """Store every artifact, and return ``{name: key}``.
 
     Raises before returning if any one of them fails, so the caller never records a
     partial set. Nothing is written to the database until this has returned.
+
+    Each artifact is built when its turn comes rather than all of them up front, and is
+    announced as it lands. Measured on a 36,000-row file, this is where most of a run's
+    wall-clock goes — serialising two parquet frames and pickling a fitted pipeline cost
+    several times what the fitting did — and before this it was the one stretch of a run
+    that reported nothing at all. A progress stream that goes quiet for the longest part
+    of the work is telling the user the thing has hung.
     """
     storage = get_storage()
     train = result.X_train.copy()
@@ -335,21 +447,38 @@ def _write_artifacts(
     test = result.X_test.copy()
     test[result.plan.target] = result.y_test
 
-    payloads: dict[str, bytes] = {
-        "plan": json.dumps(result.plan.model_dump(mode="json"), indent=2).encode("utf-8"),
-        "schema": json.dumps(result.schema, indent=2).encode("utf-8"),
-        "log": json.dumps(result.log, indent=2, default=str).encode("utf-8"),
-        "pipeline": _dump_pipeline(result),
-        "train": _to_parquet(train),
-        "test": _to_parquet(test),
-        "script": _script_for(result, ingested),
+    builders: dict[str, Callable[[], bytes]] = {
+        "plan": lambda: json.dumps(
+            result.plan.model_dump(mode="json"), indent=2
+        ).encode("utf-8"),
+        "schema": lambda: json.dumps(result.schema, indent=2).encode("utf-8"),
+        "log": lambda: json.dumps(result.log, indent=2, default=str).encode("utf-8"),
+        "pipeline": lambda: _dump_pipeline(result),
+        "train": lambda: _to_parquet(train),
+        "test": lambda: _to_parquet(test),
+        "script": lambda: _script_for(result, ingested),
     }
 
     written: dict[str, str] = {}
-    for name, payload in payloads.items():
+    total = len(builders)
+    for position, (name, build) in enumerate(builders.items(), start=1):
+        payload = build()
         key = artifact_key(run_id, name)
         storage.put(key, payload)
         written[name] = key
+        progress.emit(
+            streams,
+            {
+                "at": time.time(),
+                "scope": "preprocess",
+                "phase": "assemble",
+                "subject": name,
+                "state": "finished",
+                "fact": f"Wrote the {name} artifact — {len(payload):,} bytes.",
+                "evidence": {"artifact": name, "bytes": len(payload), "key": key},
+                "progress": {"done": position, "total": total},
+            },
+        )
     return written
 
 
@@ -364,15 +493,23 @@ def execute_plan(
     plan_row: Plan,
     frame: pd.DataFrame,
     ingested: IngestResult | None = None,
+    streams: Sequence[str] = (),
 ) -> Run:
     """Execute one stored plan version and record the run and its artifacts.
 
     The run row is created ``running`` before execution starts, so a crash leaves a row
     that plainly says it never finished rather than no evidence at all. It becomes
     ``succeeded`` only after every artifact is stored.
+
+    Args:
+        streams: progress stream ids to publish to besides the run's own id. This
+            function is synchronous and the run id does not exist for the client until
+            it returns, so a caller that wants to watch from the first event subscribes
+            to a token of its own and passes it here.
     """
     plan = plan_object(plan_row)
     run_id = uuid.uuid4().hex
+    watching: tuple[str, ...] = tuple(dict.fromkeys([run_id, *streams]))
 
     run = Run(
         id=run_id,
@@ -388,9 +525,36 @@ def execute_plan(
     session.add(run)
     session.flush()
 
+    # Announced before anything happens, and carrying what the interface needs to lay
+    # out the work it is about to watch: how many columns there are to account for, and
+    # what is being predicted.
+    progress.emit(
+        watching,
+        {
+            "at": time.time(),
+            "scope": "preprocess",
+            "phase": "run",
+            "subject": run_id,
+            "state": "started",
+            "fact": (
+                f"Running the plan for {plan.target!r} — {plan.task} — over "
+                f"{len(frame):,} row(s) and {len(plan.columns)} column(s)."
+            ),
+            "evidence": {
+                "run_id": run_id,
+                "target": plan.target,
+                "task": plan.task,
+                "rows": int(len(frame)),
+                "columns": len(plan.columns),
+                "plan_version": plan_row.version,
+            },
+            "progress": None,
+        },
+    )
+
     try:
-        result = execute(frame, plan, run_id=run_id)
-        artifacts = _write_artifacts(run_id, result, ingested)
+        result = execute(frame, plan, run_id=run_id, streams=streams)
+        artifacts = _write_artifacts(run_id, result, ingested, streams=watching)
     except Exception as exc:
         run.status = "failed"
         run.completed_at = datetime.now(timezone.utc)
@@ -401,6 +565,19 @@ def execute_plan(
             "message": str(exc)[:2000],
         }
         session.flush()
+        progress.emit(
+            watching,
+            {
+                "at": time.time(),
+                "scope": "preprocess",
+                "phase": "run",
+                "subject": run_id,
+                "state": "failed",
+                "fact": f"The run stopped: {str(exc)[:400]}",
+                "evidence": {"run_id": run_id, "type": type(exc).__name__},
+                "progress": None,
+            },
+        )
         return run
 
     run.status = "succeeded"
@@ -410,12 +587,79 @@ def execute_plan(
     run.train_rows = int(len(result.X_train))
     run.test_rows = int(len(result.X_test))
     run.n_features = int(result.X_train.shape[1])
-    run.output_hash = result.output_hash
+
+    # Measured on a 36,000-row file this is the single longest step in a run — longer
+    # than the fitting — because it reads both prepared frames through SHA-256. It is
+    # also the step that makes §6's determinism claim checkable rather than asserted,
+    # so it is worth both the time and saying out loud.
+    #
+    # Announced before it starts as well as after it finishes, which nothing else here
+    # needs: every other step reports a fact once the fact exists, and is quick enough
+    # that the gap does not read as a stall. This one is a second and a half of silence
+    # on a large file, and silence is the thing a progress stream exists to prevent.
+    progress.emit(
+        watching,
+        {
+            "at": time.time(),
+            "scope": "preprocess",
+            "phase": "verify",
+            "subject": "output_hash",
+            "state": "started",
+            "fact": (
+                f"Hashing the {run.train_rows + run.test_rows:,} prepared rows, so this "
+                "run can be compared against another."
+            ),
+            "evidence": {"rows": run.train_rows + run.test_rows},
+            "progress": None,
+        },
+    )
+    digest = result.output_hash
+    progress.emit(
+        watching,
+        {
+            "at": time.time(),
+            "scope": "preprocess",
+            "phase": "verify",
+            "subject": "output_hash",
+            "state": "finished",
+            "fact": (
+                "Hashed the prepared data. Any run of this plan version on this file "
+                f"produces {digest[:12]}… — a different digest means something changed."
+            ),
+            "evidence": {"output_hash": digest},
+            "progress": None,
+        },
+    )
+    run.output_hash = digest
     run.feature_schema = result.schema
     run.warnings = result.warnings
     run.checks = result.checks
     run.artifacts = artifacts
     session.flush()
+    progress.emit(
+        watching,
+        {
+            "at": time.time(),
+            "scope": "preprocess",
+            "phase": "run",
+            "subject": run_id,
+            "state": "finished",
+            "fact": (
+                f"Finished in {result.duration_ms:,} ms. {run.train_rows:,} training "
+                f"row(s) and {run.test_rows:,} held-out row(s), {run.n_features} "
+                "feature(s) out."
+            ),
+            "evidence": {
+                "run_id": run_id,
+                "duration_ms": result.duration_ms,
+                "train_rows": run.train_rows,
+                "test_rows": run.test_rows,
+                "n_features": run.n_features,
+                "output_hash": run.output_hash,
+            },
+            "progress": None,
+        },
+    )
     return run
 
 

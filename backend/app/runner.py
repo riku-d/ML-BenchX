@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import pandas as pd
@@ -52,6 +52,7 @@ from sklearn.preprocessing import (
 )
 from sklearn.utils.validation import check_is_fitted
 
+from app import progress
 from app.config import OUTLIER_IQR_MULTIPLIER, TARGET_ENCODER_CV
 from app.services import metafeatures
 from app.plan import ColumnPlan, PreprocessingPlan, prepare
@@ -432,9 +433,19 @@ def _record(
     params: dict[str, Any] | None = None,
     severity: str = "info",
     overridden: bool = False,
+    streams: Sequence[str] = (),
+    progress_counts: dict[str, int] | None = None,
 ) -> None:
-    """Append one §5 record. ``seq`` is assigned here so it is always contiguous."""
-    log.append({
+    """Append one §5 record, and publish it to anyone watching the run.
+
+    ``seq`` is assigned here so it is always contiguous.
+
+    The publish is in this function and not at the call sites on purpose. A record and
+    the event describing it are the same fact, and the only way to be certain they say
+    the same thing is for there to be one place that can produce either. See
+    :mod:`app.progress`.
+    """
+    entry = {
         "run_id": run_id,
         "seq": len(log) + 1,
         "stage": stage,
@@ -447,7 +458,9 @@ def _record(
         "after": after,
         "severity": severity,
         "overridden": overridden,
-    })
+    }
+    log.append(entry)
+    progress.publish_log_record(streams, entry, progress_counts)
 
 
 def _shape(frame: pd.DataFrame) -> dict[str, Any]:
@@ -555,12 +568,23 @@ def verify_log_invariant(plan: PreprocessingPlan, log: list[dict[str, Any]]) -> 
         )
 
 
-def execute(df: pd.DataFrame, plan: PreprocessingPlan, run_id: str) -> RunResult:
+def execute(
+    df: pd.DataFrame,
+    plan: PreprocessingPlan,
+    run_id: str,
+    streams: Sequence[str] = (),
+) -> RunResult:
     """Run a plan against a dataset, and record every decision as it happens.
 
     The split is recreated from the plan's seed and test size, so the folds are the ones
     the planner measured on. Nothing here re-decides anything: each column's fate comes
     from its :class:`~app.plan.ColumnPlan`.
+
+    Args:
+        streams: extra progress stream ids to publish to, besides ``run_id``. A caller
+            that must watch the run from its first event passes a token it has already
+            subscribed to, because this function is synchronous and ``run_id`` does not
+            reach the client until it returns.
     """
     import time
 
@@ -569,6 +593,9 @@ def execute(df: pd.DataFrame, plan: PreprocessingPlan, run_id: str) -> RunResult
     started = time.perf_counter()
     log: list[dict[str, Any]] = []
     warnings = list(plan.warnings)
+    # The run's own id is always a stream, so `GET /api/runs/{id}/stream` can replay a
+    # run nobody was watching at the time. Deduplicated in case a caller passes it too.
+    watching: tuple[str, ...] = tuple(dict.fromkeys([run_id, *streams]))
 
     before_all = _shape(df)
 
@@ -586,6 +613,7 @@ def execute(df: pd.DataFrame, plan: PreprocessingPlan, run_id: str) -> RunResult
             before_all, after_prepare,
             column=plan.target if record["kind"] == "blank_targets_removed" else "",
             severity=record["severity"],
+            streams=watching,
         )
 
     if df.empty:
@@ -625,16 +653,20 @@ def execute(df: pd.DataFrame, plan: PreprocessingPlan, run_id: str) -> RunResult
             "stratified": stratify is not None,
         },
         severity="info" if stratify is not None else "warn",
+        streams=watching,
     )
 
     # ---- stage 3: per-column actions, fitted on train ----------------------------
     features = df.drop(columns=[plan.target])
-    for entry in plan.columns:
+    n_columns = len(plan.columns)
+    for position, entry in enumerate(plan.columns, start=1):
         if entry.column == plan.target:
             _record(
                 log, run_id, "columns", "target", "passthrough", entry.reason,
                 {"role": "target"}, {"role": "target", "task": plan.task},
                 column=entry.column, overridden=entry.overridden,
+                streams=watching,
+                progress_counts={"done": position, "total": n_columns},
             )
             continue
 
@@ -645,6 +677,8 @@ def execute(df: pd.DataFrame, plan: PreprocessingPlan, run_id: str) -> RunResult
                 column=entry.column,
                 severity=(entry.warning or {}).get("severity", "info"),
                 overridden=entry.overridden,
+                streams=watching,
+                progress_counts={"done": position, "total": n_columns},
             )
             continue
 
@@ -660,6 +694,8 @@ def execute(df: pd.DataFrame, plan: PreprocessingPlan, run_id: str) -> RunResult
             params=entry.params,
             severity=(entry.warning or {}).get("severity", "info"),
             overridden=entry.overridden,
+            streams=watching,
+            progress_counts={"done": position, "total": n_columns},
         )
 
     kept = [e.column for e in plan.kept()]
@@ -680,6 +716,7 @@ def execute(df: pd.DataFrame, plan: PreprocessingPlan, run_id: str) -> RunResult
         f"{before_fit['columns']} input column(s) became {X_train.shape[1]}.",
         before_fit, _shape(X_train),
         params={"scaler": plan.options.scaler, "outliers": plan.options.outliers},
+        streams=watching,
     )
 
     # ---- stage 4: post-split checks ----------------------------------------------
@@ -696,6 +733,7 @@ def execute(df: pd.DataFrame, plan: PreprocessingPlan, run_id: str) -> RunResult
         {"tested": drift["tested"]}, {"flagged": drift["flagged"]},
         params={"threshold": drift["threshold"]},
         severity="warn" if drift["flagged"] else "info",
+        streams=watching,
     )
 
     if checks["baseline"]:
@@ -707,9 +745,20 @@ def execute(df: pd.DataFrame, plan: PreprocessingPlan, run_id: str) -> RunResult
             {"model": baseline["model"], "score": baseline["model_score"]},
             params={"metric": baseline["metric"], "folds": baseline["folds"]},
             severity=baseline["severity"],
+            streams=watching,
         )
 
     verify_log_invariant(plan, log)
+    # §5's guarantee, said out loud. The check has always run; until now it only spoke
+    # when it failed, and "every column has a stated fate" is the one thing a glass-box
+    # tool should be willing to assert when it is true.
+    _record(
+        log, run_id, "verify", "log_invariant", "verify_columns",
+        f"Every one of the {n_columns} input column(s) has a stated fate in this log, "
+        "and each one was checked.",
+        {"columns": n_columns}, {"accounted_for": n_columns},
+        streams=watching,
+    )
     schema = build_schema(plan, df, X_train)
 
     return RunResult(

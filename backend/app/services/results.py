@@ -41,14 +41,21 @@ from app.services.families import label as family_label
 from app.services.planning import ARTIFACT_NAMES, artifact_key
 from app.storage import get_storage
 
-__all__ = ["ResultsError", "train_run", "stored_results"]
+__all__ = [
+    "ResultsError",
+    "train_run",
+    "stored_results",
+    "read_fold",
+    "split_target",
+    "persist_results",
+]
 
 
 class ResultsError(Exception):
     """A training request that cannot be carried out, with a sentence saying why."""
 
 
-def _read_fold(run: Run, name: str) -> pd.DataFrame:
+def read_fold(run: Run, name: str) -> pd.DataFrame:
     """One of the run's two parquet folds, as the frame it was written from."""
     key = (run.artifacts or {}).get(name)
     if not key:
@@ -59,7 +66,7 @@ def _read_fold(run: Run, name: str) -> pd.DataFrame:
     return pd.read_parquet(io.BytesIO(get_storage().get(key)))
 
 
-def _split_target(frame: pd.DataFrame, target: str, fold: str) -> tuple[pd.DataFrame, pd.Series]:
+def split_target(frame: pd.DataFrame, target: str, fold: str) -> tuple[pd.DataFrame, pd.Series]:
     """Features and target, as the executor stored them.
 
     The target was appended to each fold by ``planning._write_artifacts``, so splitting
@@ -89,18 +96,38 @@ def train_run(
             "train on." + (f" It failed: {(run.error or {}).get('message', '')}" if run.error else "")
         )
 
-    train_frame = _read_fold(run, "train")
-    test_frame = _read_fold(run, "test")
-    X_train, y_train = _split_target(train_frame, run.target, "training")
-    X_test, y_test = _split_target(test_frame, run.target, "held-out")
+    train_frame = read_fold(run, "train")
+    test_frame = read_fold(run, "test")
+    X_train, y_train = split_target(train_frame, run.target, "training")
+    X_test, y_test = split_target(test_frame, run.target, "held-out")
 
     report = training.train_all(
         X_train, y_train, X_test, y_test, run.task, seed=run.seed or SEED,
         max_workers=max_workers,
     )
 
-    # ---- explain the winner -------------------------------------------------------
-    #
+    return persist_results(session, run, report, X_train, X_test, y_test)
+
+
+def persist_results(
+    session: Session,
+    run: Run,
+    report: training.TrainingReport,
+    X_train: pd.DataFrame,
+    X_test: pd.DataFrame,
+    y_test: pd.Series,
+) -> dict[str, Any]:
+    """Explain the winner, write both artifacts, and point the run at them.
+
+    Split out of :func:`train_run` so the Celery callback does exactly this and not
+    something that resembles it. The explanation and the two artifacts are the part a
+    reader actually keeps, and two implementations of it would be two chances to write
+    a `models.json` that disagrees with the leaderboard that produced it.
+
+    ``report.fitted`` may be empty — under Celery the fits happened elsewhere and only
+    the winner is loaded back, and if even that could not be read the explanation says
+    so rather than being invented.
+    """
     # One explanation, for the family that topped the leaderboard. Explaining all six
     # would multiply the cost for an answer about five models the user is not going to
     # use, and PRD.md §10 asks for the top model.

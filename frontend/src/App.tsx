@@ -26,18 +26,36 @@ const PlanReview = lazy(() =>
   import("./workspace/PlanReview").then((module) => ({ default: module.PlanReview })),
 );
 
+/**
+ * The editor's own window, loaded on demand for the same reason.
+ *
+ * Monaco is fetched at runtime by `@monaco-editor/react`, but the panel around it and
+ * everything it imports need not be in the first chunk a reader downloads — most
+ * sessions never open it. The workspace lazy-loads this same module for its dialog
+ * fallback, so the two share one chunk and it is fetched once.
+ */
+const CodeWindow = lazy(() =>
+  import("./workspace/CodeSurface").then((module) => ({ default: module.CodeWindow })),
+);
+
 type Route =
   | { screen: "landing" }
   | { screen: "upload" }
   /** `view` is null until the workspace has resolved one — see `resolveViewMode`. */
   | { screen: "workspace"; datasetId: string; view: ViewMode | null }
-  | { screen: "plan"; datasetId: string };
+  | { screen: "plan"; datasetId: string }
+  /** The editor on its own, in a second window beside the workspace. */
+  | { screen: "code"; datasetId: string };
 
 function parseHash(): Route {
   const hash = window.location.hash.replace(/^#\/?/, "");
   if (hash.startsWith("plan/")) {
     const datasetId = hash.slice("plan/".length);
     if (datasetId) return { screen: "plan", datasetId };
+  }
+  if (hash.startsWith("code/")) {
+    const datasetId = hash.slice("code/".length);
+    if (datasetId) return { screen: "code", datasetId };
   }
   if (hash.startsWith("workspace/")) {
     // `workspace/{id}?view=explain`. The id is read off the front rather than by
@@ -55,6 +73,7 @@ function parseHash(): Route {
 
 function toHash(route: Route): string {
   if (route.screen === "plan") return `#/plan/${route.datasetId}`;
+  if (route.screen === "code") return `#/code/${route.datasetId}`;
   if (route.screen === "workspace") {
     const query = route.view ? `?view=${route.view}` : "";
     return `#/workspace/${route.datasetId}${query}`;
@@ -92,6 +111,20 @@ export default function App() {
     window.history.replaceState(null, "", hash);
     setRoute({ screen: "workspace", datasetId, view });
   }, []);
+
+  if (route.screen === "code") {
+    return (
+      <Suspense
+        fallback={
+          <div className="flex h-screen items-center justify-center text-muted">
+            Loading the editor…
+          </div>
+        }
+      >
+        <CodeWindow key={route.datasetId} datasetId={route.datasetId} />
+      </Suspense>
+    );
+  }
 
   if (route.screen === "plan") {
     return (

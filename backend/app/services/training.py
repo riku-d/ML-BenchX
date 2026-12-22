@@ -87,7 +87,7 @@ from sklearn.svm import SVC, SVR
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 from threadpoolctl import threadpool_limits
 
-from app.config import SEED
+from app.config import SEED, TRAINING_CONCURRENCY
 from app.services.families import FAMILIES, label as family_label
 
 __all__ = [
@@ -95,6 +95,11 @@ __all__ = [
     "CAPS",
     "TrainingReport",
     "train_all",
+    "train_one",
+    "assemble_report",
+    "estimators_for",
+    "baseline_for",
+    "Outcome",
     "is_classification",
 ]
 
@@ -106,7 +111,7 @@ __all__ = [
 #: browser rendering the result are not competing with the training job for the last
 #: core. Raising this on a larger machine is a one-line change; lowering it to 1 is the
 #: documented fallback when a pool misbehaves, and the payload will say so.
-MAX_WORKERS = 3
+MAX_WORKERS = TRAINING_CONCURRENCY
 
 #: Per-family limits. ``rows`` is a cap on the *training* fold; ``features`` is a cap on
 #: the width of the encoded matrix, above which the family is not run at all.
@@ -152,7 +157,7 @@ def is_classification(task: str) -> bool:
     return task.strip().lower().startswith(("binary", "multiclass", "class"))
 
 
-def _estimators(classification: bool, seed: int) -> dict[str, Any]:
+def estimators_for(classification: bool, seed: int) -> dict[str, Any]:
     """One estimator per family, at library defaults.
 
     Copied deliberately from ``scripts/build_corpus.py``, which is the offline corpus
@@ -295,7 +300,7 @@ PRIMARY_METRIC = {"classification": "f1_macro", "regression": "r2"}
 
 
 @dataclass
-class _Outcome:
+class Outcome:
     """One family's result, plus when it ran — the raw material for both the
     leaderboard and the concurrency measurement."""
 
@@ -307,7 +312,7 @@ class _Outcome:
     X_used: pd.DataFrame | None = None
 
 
-def _train_one(
+def train_one(
     family: str,
     estimator: Any,
     X_train: pd.DataFrame,
@@ -317,7 +322,7 @@ def _train_one(
     classification: bool,
     seed: int,
     clock: Callable[[], float],
-) -> _Outcome:
+) -> Outcome:
     """Fit one family and score it, recording a reason instead of a number on failure.
 
     Every exception is caught. One pathological pairing of dataset and estimator must
@@ -330,7 +335,7 @@ def _train_one(
     feature_cap = CAPS[family]["features"]
 
     if feature_cap is not None and n_features > feature_cap:
-        return _Outcome(
+        return Outcome(
             family=family,
             started=started,
             finished=clock(),
@@ -354,7 +359,7 @@ def _train_one(
             estimator.fit(X_fit, y_fit)
             metrics = _metrics(estimator, X_test, y_test, classification)
     except Exception as exc:  # noqa: BLE001 - one bad pairing must not stop the job
-        return _Outcome(
+        return Outcome(
             family=family,
             started=started,
             finished=clock(),
@@ -368,7 +373,7 @@ def _train_one(
         )
 
     finished = clock()
-    return _Outcome(
+    return Outcome(
         family=family,
         started=started,
         finished=finished,
@@ -405,6 +410,15 @@ def _max_overlap(spans: list[tuple[float, float]]) -> int:
     span is disjoint and this returns 1. Claiming parallel execution without measuring
     it would be exactly the kind of unverified assertion the rest of this product
     refuses to make.
+
+    The spans must be on the **wall clock**, not a monotonic one. ``perf_counter`` has an
+    arbitrary origin per process, so under Celery — where each family is fitted in a
+    different process — two spans measured that way can be compared only by accident,
+    and this function would return a number that looks like evidence and is noise. The
+    wall clock is the only one two processes share. It buys that at the cost of being
+    adjustable by NTP, which over the seconds a fit takes is not a real risk, and it is
+    only comparable on **one machine**: workers spread across hosts would need their
+    clocks disciplined before this number meant anything.
     """
     events: list[tuple[float, int]] = []
     for start, end in spans:
@@ -488,7 +502,7 @@ DUMMY_STRATEGIES: tuple[str, ...] = ("most_frequent", "uniform", "stratified", "
 DUMMY_REGRESSION_STRATEGIES: tuple[str, ...] = ("mean", "median")
 
 
-def _baseline(
+def baseline_for(
     X_train: pd.DataFrame,
     y_train: pd.Series,
     X_test: pd.DataFrame,
@@ -570,10 +584,11 @@ def train_all(
     notes: list[str] = []
 
     n_features = X_train.shape[1]
-    started = time.perf_counter()
+    started = time.time()
 
-    def clock() -> float:
-        return time.perf_counter() - started
+    # Wall clock, not `perf_counter`. See `_max_overlap`: these spans have to be
+    # comparable with spans recorded in other processes, and only this clock is.
+    clock = time.time
 
     if n_features > HARD_FEATURE_CEILING:
         notes.append(
@@ -589,7 +604,7 @@ def train_all(
             concurrency={"workers": max_workers, "submitted": 0, "max_observed_overlap": 0},
             primary_metric=metric,
             best_family=None,
-            duration_ms=int(clock() * 1000),
+            duration_ms=int((clock() - started) * 1000),
             n_train_rows=int(len(X_train)),
             n_test_rows=int(len(X_test)),
             n_features=int(n_features),
@@ -597,13 +612,13 @@ def train_all(
             notes=notes,
         )
 
-    estimators = _estimators(classification, seed)
-    outcomes: dict[str, _Outcome] = {}
+    estimators = estimators_for(classification, seed)
+    outcomes: dict[str, Outcome] = {}
 
     with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="train") as pool:
         futures = {
             pool.submit(
-                _train_one,
+                train_one,
                 family,
                 estimators[family],
                 X_train,
@@ -620,12 +635,77 @@ def train_all(
             outcome = future.result()
             outcomes[outcome.family] = outcome
 
-    baseline = _baseline(X_train, y_train, X_test, y_test, classification, metric, seed)
-    duration_ms = int(clock() * 1000)
+    baseline = baseline_for(X_train, y_train, X_test, y_test, classification, metric, seed)
+    duration_ms = int((clock() - started) * 1000)
+
+    return assemble_report(
+        outcomes=outcomes,
+        baseline=baseline,
+        task=task,
+        seed=seed,
+        workers=max_workers,
+        duration_ms=duration_ms,
+        n_train_rows=int(len(X_train)),
+        n_test_rows=int(len(X_test)),
+        n_features=int(n_features),
+        executor="ThreadPoolExecutor",
+        notes=notes,
+    )
+
+
+def assemble_report(
+    *,
+    outcomes: dict[str, Outcome],
+    baseline: dict[str, Any],
+    task: str,
+    seed: int,
+    workers: int,
+    duration_ms: int,
+    n_train_rows: int,
+    n_test_rows: int,
+    n_features: int,
+    executor: str,
+    notes: list[str] | None = None,
+) -> TrainingReport:
+    """Turn six outcomes and a baseline into the leaderboard, with its caveats.
+
+    Extracted from :func:`train_all` so the Celery path produces the *same* leaderboard
+    rather than a second implementation of it. Everything a reader is warned about here
+    — no family beating the trivial baseline, a best ROC-AUC near a coin flip, families
+    that produced no score — is derived, and a second copy of that derivation would be
+    free to drift from this one while both looked right.
+
+    ``outcomes`` may carry fitted estimators or not. Under Celery they do not: the fits
+    happened in other processes, and the winner's estimator is loaded from storage by
+    the caller that needs it.
+    """
+    classification = is_classification(task)
+    kind = "classification" if classification else "regression"
+    metric = PRIMARY_METRIC[kind]
+    notes = list(notes or [])
 
     spans = [(one.started, one.finished) for one in outcomes.values()]
     overlap = _max_overlap(spans)
     serial_ms = int(sum((end - start) for start, end in spans) * 1000)
+
+    # Two different durations, and conflating them flatters or libels the executor
+    # depending on which way round you do it. `fit_window_ms` is from the first fit
+    # starting to the last one ending — the only span comparable with the summed fits,
+    # and so the only honest denominator for a speedup. `duration_ms` is the whole job,
+    # queueing and assembly included. On the thread path they are nearly the same. Under
+    # Celery they are not: a measured job spent 150ms fitting and 3.8s in the broker, and
+    # dividing the summed fits by *that* produced a "speedup" of 0.07, which reads as a
+    # claim that parallelism made things fourteen times worse. The difference is real and
+    # belongs in the report, but it is overhead, and it is reported as overhead.
+    fit_window_ms = (
+        int((max(end for _, end in spans) - min(start for start, _ in spans)) * 1000)
+        if spans
+        else 0
+    )
+
+    baseline_value = (
+        baseline.get("metrics", {}).get(metric) if baseline["status"] == "succeeded" else None
+    )
 
     # Rank. Only succeeded families are ranked; the rest keep their reason and are
     # listed after, so the table shows six rows whatever happened.
@@ -634,10 +714,6 @@ def train_all(
     ]
     succeeded.sort(key=lambda one: one.payload["metrics"][metric], reverse=True)
     best_family = succeeded[0].family if succeeded else None
-
-    baseline_value = (
-        baseline.get("metrics", {}).get(metric) if baseline["status"] == "succeeded" else None
-    )
 
     models: list[dict[str, Any]] = []
     for rank, one in enumerate(succeeded, start=1):
@@ -655,8 +731,19 @@ def train_all(
         models.append(row)
 
     for family in FAMILIES:
-        one = outcomes[family]
-        if one.payload["status"] != "succeeded":
+        one = outcomes.get(family)
+        if one is None:
+            # A family the executor never reported on. Recorded as an absence with a
+            # reason rather than dropped, so the table still shows six rows.
+            models.append({
+                "family": family,
+                "label": family_label(family, kind),
+                "rank": None,
+                "status": "failed",
+                "reason": "No worker reported a result for this family.",
+                "primary_metric_value": None,
+            })
+        elif one.payload["status"] != "succeeded":
             models.append(
                 {
                     "family": family,
@@ -710,25 +797,31 @@ def train_all(
         models=models,
         baseline=baseline,
         concurrency={
-            "workers": max_workers,
+            "workers": workers,
             "submitted": len(FAMILIES),
             "max_observed_overlap": overlap,
             "wall_clock_ms": duration_ms,
+            "fit_window_ms": fit_window_ms,
+            "overhead_ms": max(duration_ms - fit_window_ms, 0),
             "summed_model_ms": serial_ms,
-            "speedup_vs_serial": round(serial_ms / duration_ms, 2) if duration_ms else None,
-            "executor": "ThreadPoolExecutor",
+            "speedup_vs_serial": (
+                round(serial_ms / fit_window_ms, 2) if fit_window_ms else None
+            ),
+            "executor": executor,
             "threads_per_model": 1,
             "note": (
-                "Overlap is measured from each job's own start and finish on one "
-                "monotonic clock, not assumed from the worker count."
+                "Overlap is measured from each job's own start and finish on the wall "
+                "clock, not assumed from the worker count. The speedup compares the "
+                "summed fits against the window they actually occupied; the executor's "
+                "own cost is reported separately as overhead rather than folded in."
             ),
         },
         primary_metric=metric,
         best_family=best_family,
         duration_ms=duration_ms,
-        n_train_rows=int(len(X_train)),
-        n_test_rows=int(len(X_test)),
-        n_features=int(n_features),
+        n_train_rows=n_train_rows,
+        n_test_rows=n_test_rows,
+        n_features=n_features,
         seed=seed,
         notes=notes,
         fitted={

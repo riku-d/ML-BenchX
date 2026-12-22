@@ -109,7 +109,21 @@ class LocalStorage(StorageBackend):
         return self.path_for(key).is_file()
 
     def delete(self, key: str) -> None:
-        self.path_for(key).unlink(missing_ok=True)
+        path = self.path_for(key)
+        path.unlink(missing_ok=True)
+
+        # Take the folder with it if that was the last thing in it. A training job
+        # writes six estimators under a folder of its own and deletes them when it is
+        # done; without this the bytes go and the folders stay, and ten jobs leave ten
+        # empty directories. Only ever removes an empty directory, never the root, and
+        # a directory another job is still writing into is not empty.
+        parent = path.parent
+        while parent != self.root and self.root in parent.parents:
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
 
     def open(self, key: str, mode: str = "rb") -> BinaryIO:
         path = self.path_for(key)

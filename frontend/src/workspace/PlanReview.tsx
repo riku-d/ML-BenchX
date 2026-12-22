@@ -46,10 +46,19 @@ import {
   type PlanWarning,
   type Recommendation,
   type Run,
+  type RunProgressEvent,
+  type TrainProgressEvent,
+  type TrainingJob,
+  progressToken,
+  watchProgress,
+  watchTrainingJob,
 } from "../api";
+import { RunTheatre } from "./RunTheatre";
+import { TrainingTheatre } from "./TrainingTheatre";
+import { AdvisorPanel } from "./AdvisorPanel";
 // Note: `Tooltip` in this file is recharts', not ours. The vocabulary tooltip arrives
 // through `Term`, which wraps the shared one, so the two never have to share a name.
-import { Code2 } from "lucide-react";
+import { Code2, Sparkles } from "lucide-react";
 import { describeStats } from "../explain/stats";
 import { Mechanism } from "../explain/Mechanism";
 import { Term } from "../explain/Term";
@@ -298,6 +307,21 @@ function ColumnRow({
 
         <td className="py-2 text-xs text-muted">
           {column.reason}
+          {/* The advisor's sentence sits under the measured one and is marked as its
+              own, so the two are never read as one voice. */}
+          {column.advisor_reason ? (
+            <span className="mt-1 flex items-start gap-1 text-[11px] text-faint">
+              <Sparkles size={11} className="mt-0.5 shrink-0 text-[var(--color-accent)]" />
+              <span>
+                {column.advisor_reason}{" "}
+                <span className="italic">
+                  {column.provenance === "advised"
+                    ? "— this column's action came from that advice"
+                    : "— advice that matched what was already measured"}
+                </span>
+              </span>
+            </span>
+          ) : null}
           {column.warning && column.warning.message.trim() !== column.reason.trim() ? (
             <span className="mt-1 block">
               <Badge tone={SEVERITY_TONE[column.warning.severity] ?? "neutral"}>
@@ -491,6 +515,8 @@ function ModelsPanel({
   onRunPlan: () => Promise<Run | null>;
 }) {
   const [board, setBoard] = useState<Leaderboard | null>(null);
+  const [job, setJob] = useState<TrainingJob | null>(null);
+  const [trainEvents, setTrainEvents] = useState<TrainProgressEvent[]>([]);
   const [explanation, setExplanation] = useState<Explanation | null>(null);
   const [advice, setAdvice] = useState<Recommendation | null>(null);
   const [busy, setBusy] = useState(false);
@@ -552,8 +578,45 @@ function ModelsPanel({
         );
         return;
       }
+      // Training is started as a *job*: the POST returns once the work is under way,
+      // and the six fits report themselves on the job's stream while it runs. The old
+      // call blocked until the leaderboard was ready, which is why the stage could only
+      // ever say "Fitting six models…" — by the time anything was known, it was over.
       setStage("Fitting six models…");
-      setBoard(await api.trainRun(target.id));
+      setTrainEvents([]);
+      const started = await api.startTrainingJob(target.id);
+      setJob(started);
+
+      let settle: () => void = () => {};
+      const closed = new Promise<void>((resolve) => {
+        settle = resolve;
+      });
+      const stop = watchTrainingJob(started.id, {
+        onEvent: (event) => setTrainEvents((previous) => [...previous, event]),
+        onDone: () => settle(),
+        onError: () => settle(),
+      });
+      try {
+        // The stream's own terminal event is the signal, not a poll. The timeout is a
+        // backstop for a dropped connection, not the expected path.
+        await Promise.race([
+          closed,
+          new Promise((resolve) => setTimeout(resolve, 15 * 60 * 1000)),
+        ]);
+      } finally {
+        stop();
+      }
+
+      const finished = await api.readTrainingJob(started.id).catch(() => started);
+      setJob(finished);
+      if (finished.status === "failed") {
+        setError(
+          finished.error?.message ??
+            "Training stopped before it could report. The job's own error is recorded.",
+        );
+        return;
+      }
+      setBoard(await api.readModels(target.id));
       setExplanation(await api.readExplanation(target.id).catch(() => null));
       api
         .recommendation(target.id)
@@ -569,6 +632,7 @@ function ModelsPanel({
     }
   }, [run, onRunPlan]);
 
+  const showTheatre = trainEvents.length > 0 || (job !== null && busy);
   const primary = board?.primary_metric ?? "";
   const baselineValue =
     typeof board?.baseline?.metrics?.[primary] === "number"
@@ -584,16 +648,27 @@ function ModelsPanel({
           <Button onClick={train} disabled={busy}>
             {busy ? "Working…" : board ? "Train again" : "Train six models"}
           </Button>
-          {busy ? (
+          {busy && !trainEvents.length ? (
             <span className="flex items-center gap-2 text-xs text-muted">
               <Spinner /> {stage}
               {run
-                ? ` Six families on ${run.split.train_rows.toLocaleString()} training rows, three at a time.`
-                : " The plan runs first, then six families train on its training rows, three at a time."}
+                ? ` Six families on ${run.split.train_rows.toLocaleString()} training rows.`
+                : " The plan runs first, then six families train on its training rows."}
             </span>
           ) : null}
           {error ? <span className="text-xs text-warn">{error}</span> : null}
         </div>
+
+        {showTheatre ? (
+          <div className="mt-3">
+            <TrainingTheatre
+              events={trainEvents}
+              job={job}
+              board={board}
+              running={busy}
+            />
+          </div>
+        ) : null}
         {!run && !busy ? (
           <p className="mt-2 text-xs text-faint">
             This plan has not been executed yet. Training will run it first — or press
@@ -1002,6 +1077,8 @@ export function PlanReview({
   const [edits, setEdits] = useState<Record<string, PlanAction>>({});
   const [expanded, setExpanded] = useState<string | null>(null);
   const [busy, setBusy] = useState<"loading" | "saving" | "running" | null>("loading");
+  /** Everything the server has said about the run in progress, oldest first. */
+  const [events, setEvents] = useState<RunProgressEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [confirmRun, setConfirmRun] = useState(false);
 
@@ -1100,19 +1177,66 @@ export function PlanReview({
     }
   }, [edits, pendingCount, plan]);
 
+  /** Go back to the target measured from the file.
+   *
+   * The deterministic answer is computed on every proposal whether or not the advisor
+   * is consulted, which is what makes this one request rather than a re-analysis. It
+   * writes a new plan version, so a reader who changes their mind still has the plan
+   * that took the advice. */
+  const dismissAdvice = useCallback(async () => {
+    if (!plan) return;
+    setBusy("saving");
+    setError(null);
+    try {
+      setPlan(await api.dismissAdvice(plan.dataset_id));
+      setEdits({});
+    } catch (exc) {
+      setError(
+        exc instanceof Error ? exc.message : "That could not be changed back.",
+      );
+    } finally {
+      setBusy(null);
+    }
+  }, [plan]);
+
   const execute = useCallback(async (): Promise<Run | null> => {
     if (!plan) return null;
     setConfirmRun(false);
     setBusy("running");
     setError(null);
+    setEvents([]);
+
+    // Subscribed before the run is asked for, and that order is the whole point: the
+    // call below is synchronous on the server, so the run's own id does not exist here
+    // until the work is already over. The token is how this screen can watch a run it
+    // has not yet started.
+    const token = progressToken();
+    let settle: () => void = () => {};
+    const closed = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    const stop = watchProgress(token, {
+      onEvent: (event) => setEvents((previous) => [...previous, event]),
+      onDone: () => settle(),
+      onError: () => settle(),
+    });
+
     try {
-      const next = await api.runPlan(plan.id);
+      const next = await api.runPlan(plan.id, token);
       setRun(next);
+
+      // The POST resolves when the work is done, but the stream's last events are still
+      // in flight — measured at about 40ms behind. Closing the connection here, as this
+      // did at first, cut off the event that says the run finished, and the stage strip
+      // was left spinning on a run that was already over. So: wait for the stream to
+      // close itself, and only give up on it after a second and a half.
+      await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 1500))]);
       return next;
     } catch (exc) {
       setError(exc instanceof Error ? exc.message : "The run could not be started.");
       return null;
     } finally {
+      stop();
       setBusy(null);
     }
   }, [plan]);
@@ -1208,6 +1332,19 @@ export function PlanReview({
           <WarningCard key={`plan-${index}`} warning={warning} />
         ))}
 
+        {/* Above the columns, because what the advisor did to the target changes what
+            every row of that table is about. */}
+        <AdvisorPanel
+          advisor={plan.advisor}
+          busy={busy !== null}
+          onDismiss={
+            plan.advisor?.used && plan.advisor.target &&
+            plan.advisor.target.adopted !== plan.advisor.target.deterministic
+              ? dismissAdvice
+              : undefined
+          }
+        />
+
         <section>
           <PanelHeading aside={
             <span className="text-[11px] normal-case tracking-normal text-faint">
@@ -1259,6 +1396,28 @@ export function PlanReview({
             </table>
           </div>
         </section>
+
+        {/* The run as it happened. Stays after it finishes: it is the readable record,
+            and the step log in the run report below is its detailed twin. */}
+        {events.length ? (
+          <section>
+            <PanelHeading aside={
+              <span className="text-[11px] normal-case tracking-normal text-faint">
+                Every step, as the server reported it
+              </span>
+            }>
+              {busy === "running" ? "Running" : "What the run did"}
+            </PanelHeading>
+            <div className="mt-3">
+              <RunTheatre
+                events={events}
+                columns={plan.columns}
+                target={plan.target}
+                running={busy === "running"}
+              />
+            </div>
+          </section>
+        ) : null}
 
         {run ? (
           <section>

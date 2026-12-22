@@ -16,12 +16,61 @@ Every constant can be overridden with an environment variable of the same name p
 ``MLBENCHX_`` — ``MLBENCHX_MAX_UPLOAD_BYTES=104857600``. Overrides are read once at
 import. This exists so an operator can raise a limit without editing code; the defaults
 below are what the app is designed around.
+
+Those variables can come from the environment directly, or from a ``.env`` file at the
+repository root, which is read at import — see the block below for why the path is fixed
+and why the file never wins against a variable that is already set. ``.env.example``
+lists every setting with its default. ``.env`` itself is ignored by git, because it is
+where ``MLBENCHX_GEMINI_API_KEY`` is meant to live.
 """
 
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
+
+# --------------------------------------------------------------------------------------
+# Reading the .env file
+# --------------------------------------------------------------------------------------
+#
+# One file at the repository root holds the settings an operator sets, so that the API
+# and the Celery worker — two processes, started from two different directories — read
+# one source instead of each relying on someone having exported the same variables into
+# both shells. That mistake is silent: the API finds the key, the worker does not, and
+# the advisor appears to work until training runs.
+#
+# Three decisions worth stating, because each has a quieter alternative that is wrong:
+#
+# 1. The path is resolved from *this file*, not searched from the current directory.
+#    `find_dotenv()` walks up from the process's cwd, so `uvicorn` started in `backend/`
+#    and a worker started at the root would disagree about which file is in force, or
+#    find none. An absolute path derived from `__file__` cannot drift.
+#
+# 2. `override=False`, which is the default and is relied on deliberately: a variable
+#    already in the environment beats the file. That is what makes the file safe in
+#    production, where systemd, Docker or a secret manager puts the real values in the
+#    environment and must not be quietly overruled by a stale file left in the image.
+#
+# 3. The file is not read under pytest. The suite asserts the behaviour of the defaults
+#    in this module — that the advisor is off, that labels are not sent. If a developer's
+#    own `.env` could reach it, the same commit would pass on one machine and fail on
+#    another, and the suite would stop being evidence about the code. Tests that want a
+#    setting changed say so with `monkeypatch`.
+#
+# The import is optional on purpose. `python-dotenv` is declared in requirements.txt, but
+# if it is missing the app still runs on environment variables alone: a missing
+# convenience should not stop the program, which is the same rule the advisory layer
+# follows.
+_ENV_FILE = Path(os.environ.get("MLBENCHX_ENV_FILE") or Path(__file__).resolve().parents[2] / ".env")
+
+if "pytest" not in sys.modules and _ENV_FILE.is_file():
+    try:
+        from dotenv import load_dotenv
+    except ImportError:  # pragma: no cover - exercised by uninstalling the package
+        pass
+    else:
+        load_dotenv(_ENV_FILE, override=False)
 
 __all__ = [
     "MAX_UPLOAD_BYTES",
@@ -69,6 +118,16 @@ __all__ = [
     "DATABASE_URL",
     "STORAGE_ROOT",
     "MAX_RUNS_IN_MEMORY",
+    "PROGRESS_BUFFER",
+    "PROGRESS_MAX_STREAMS",
+    "PROGRESS_STREAM_TIMEOUT_SECONDS",
+    "PROGRESS_POLL_SECONDS",
+    "PROGRESS_HEARTBEAT_SECONDS",
+    "TRAINING_BACKEND",
+    "TRAINING_CONCURRENCY",
+    "BROKER_URL",
+    "RESULT_BACKEND",
+    "CELERY_TASK_TIME_LIMIT",
     "EXECUTION_TIMEOUT_SECONDS",
     "EXECUTION_CPU_SECONDS",
     "EXECUTION_MEMORY_BYTES",
@@ -81,6 +140,13 @@ __all__ = [
     "SCALER_CLIP",
     "STRIP_WIDTH",
     "MAX_COLUMNS_IN_EXPLANATION",
+    "LLM_ENABLED",
+    "LLM_MODEL",
+    "LLM_TIMEOUT_SECONDS",
+    "LLM_MIN_CONFIDENCE",
+    "LLM_MAX_CALLS_PER_DATASET",
+    "LLM_SEND_CATEGORY_LABELS",
+    "LLM_CACHE_ENABLED",
 ]
 
 
@@ -96,6 +162,18 @@ def _float(name: str, default: float) -> float:
 
 def _str(name: str, default: str) -> str:
     return os.environ.get(f"MLBENCHX_{name}") or default
+
+
+def _bool(name: str, default: bool) -> bool:
+    """Read a flag. "0", "false", "no" and "off" are false; anything else set is true.
+
+    Spelled out because a flag whose only false value is the empty string is a flag
+    people turn on by accident when they write ``=0``.
+    """
+    raw = os.environ.get(f"MLBENCHX_{name}")
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
 # --------------------------------------------------------------------------------------
@@ -427,6 +505,71 @@ MAX_RUNS_IN_MEMORY = _int("MAX_RUNS_IN_MEMORY", 20)
 
 
 # --------------------------------------------------------------------------------------
+# Progress streaming
+# --------------------------------------------------------------------------------------
+
+#: Events kept per stream. A run of a wide dataset emits one event per column plus a
+#: handful for the split, the fit and the checks, so 500 holds the whole story of a
+#: 400-column file — and the whole story is what a client that connected late needs,
+#: since a synchronous run can finish before a browser has opened its connection.
+PROGRESS_BUFFER = _int("PROGRESS_BUFFER", 500)
+
+#: Streams kept at once, oldest evicted. Bounds the memory a long-lived server spends
+#: remembering runs nobody is watching any more; 64 is more than any one person has open.
+PROGRESS_MAX_STREAMS = _int("PROGRESS_MAX_STREAMS", 64)
+
+#: How long a stream connection waits for its terminal event before closing itself.
+#: A client may subscribe to a stream whose work never starts — a mistyped token, or a
+#: request that failed before it reached the executor — and without this that connection
+#: would be held until the browser gave up. Matched to the execution timeout, which is
+#: the longest a run can legitimately take.
+PROGRESS_STREAM_TIMEOUT_SECONDS = _int("PROGRESS_STREAM_TIMEOUT_SECONDS", 300)
+
+#: How often the stream looks for new events. The events are produced in a worker thread
+#: and read on the event loop, and this is the latency that costs: a tenth of a second
+#: on a progress bar, against the cost of handing each event across threads into a
+#: running loop.
+PROGRESS_POLL_SECONDS = _float("PROGRESS_POLL_SECONDS", 0.1)
+
+#: How often an idle stream sends a comment line. Proxies and load balancers close a
+#: connection that has said nothing for a while, and an SSE comment is the cheapest
+#: thing that counts as saying something.
+PROGRESS_HEARTBEAT_SECONDS = _int("PROGRESS_HEARTBEAT_SECONDS", 15)
+
+
+# --------------------------------------------------------------------------------------
+# Training execution
+# --------------------------------------------------------------------------------------
+
+#: Which executor fits the six families. ``threads`` keeps everything in this process —
+#: no broker, no worker, nothing to run — and is the default because the app must work
+#: on a machine with nothing installed. ``celery`` hands each family to a worker.
+TRAINING_BACKEND = _str("TRAINING_BACKEND", "threads")
+
+#: How many families may fit at once. Three rather than six on purpose: each estimator
+#: is already using BLAS threads underneath, so six concurrent fits on a four-core
+#: laptop oversubscribe the machine and the wall clock gets *worse*. Raise it where
+#: there are cores to spare; the UI reads the measured overlap, not this number, so a
+#: change here cannot make the interface claim a parallelism that did not happen.
+TRAINING_CONCURRENCY = _int("TRAINING_CONCURRENCY", 3)
+
+#: Where Celery puts the work. Redis is what the deployment uses. A machine with no
+#: Redis can run the whole thing on the filesystem transport instead —
+#: ``filesystem://`` with ``MLBENCHX_BROKER_FOLDER`` — which needs nothing installed and
+#: is how this path is exercised locally.
+BROKER_URL = _str("BROKER_URL", "redis://localhost:6379/0")
+
+#: Where results come back. A chord needs a result backend that can hold the group, so
+#: this cannot be left unset when the Celery backend is in use.
+RESULT_BACKEND = _str("RESULT_BACKEND", "redis://localhost:6379/1")
+
+#: Hard ceiling on one family's fit, in seconds. A worker killed at this limit reports a
+#: timeout for that family; the other five still finish and the leaderboard still shows
+#: six rows.
+CELERY_TASK_TIME_LIMIT = _int("CELERY_TASK_TIME_LIMIT", 900)
+
+
+# --------------------------------------------------------------------------------------
 # Stage 4 — meta-learning
 # --------------------------------------------------------------------------------------
 
@@ -474,3 +617,61 @@ STRIP_WIDTH = _int("STRIP_WIDTH", 3)
 #: Explanations name at most this many columns inline before switching to a summary.
 #: Every value is always present in the machine-readable details block.
 MAX_COLUMNS_IN_EXPLANATION = _int("MAX_COLUMNS_IN_EXPLANATION", 6)
+
+
+# --------------------------------------------------------------------------------------
+# The advisory LLM layer
+# --------------------------------------------------------------------------------------
+#
+# The API key is deliberately NOT read here. It is read in `services/advisor/gemini.py`
+# and nowhere else. This module is imported almost everywhere, its values end up in log
+# lines and error messages, and a secret in it would eventually be printed by something
+# that had no idea it was holding one.
+
+#: Whether the advisor is consulted at all. Off by default: the deterministic path is
+#: the product, and a fresh checkout must behave identically to one with no network.
+#: Turning this on with no key configured is not an error — the advisor reports itself
+#: unavailable and every decision stays measured.
+LLM_ENABLED = _bool("LLM_ENABLED", False)
+
+#: Which Gemini model to ask. Flash-Lite because the work is a few kilobytes of column
+#: statistics and a schema-constrained answer, not reasoning over a corpus; paying for a
+#: larger model here would buy nothing a validator does not already check.
+LLM_MODEL = _str("LLM_MODEL", "gemini-flash-lite-latest")
+
+#: How long one call may take before the deterministic answer is used instead. A person
+#: is waiting on a plan screen; twenty seconds is already a long time to look at a
+#: spinner, and the fallback costs nothing.
+LLM_TIMEOUT_SECONDS = _int("LLM_TIMEOUT_SECONDS", 20)
+
+#: How sure the advisor must claim to be before its target is adopted. Below this the
+#: deterministic detector's answer stands. Its own confidence is self-reported and so
+#: worth little on its own — this is a floor, not the test; `arbitrate` checks the
+#: column against the real frame regardless.
+LLM_MIN_CONFIDENCE = _float("LLM_MIN_CONFIDENCE", 0.6)
+
+#: Calls allowed per dataset, ever. A plan can be re-proposed many times while a user
+#: edits it, and without a ceiling a single dataset could spend an unbounded amount of
+#: someone's quota. Cache hits do not count against it.
+LLM_MAX_CALLS_PER_DATASET = _int("LLM_MAX_CALLS_PER_DATASET", 3)
+
+#: Whether up to five category *labels* from low-cardinality categorical columns may be
+#: included in the payload.
+#:
+#: **Off**, and the reason is a commitment rather than a preference. The seed grant
+#: proposal's rule, carried verbatim into `docs/PRODUCT.md`, is that "only column names
+#: and aggregate statistics are transmitted; no data row is ever sent", and that "no row
+#: values leave the machine". A category label is a value out of the user's file — a
+#: distinct one, but a value. Sending five of them by default would breach a rule the
+#: project has made to an institution, and no amount of usefulness outranks that.
+#:
+#: It is useful: "male / female" says what a column means in a way "two distinct values"
+#: cannot. So it stays available, deliberately, behind a switch that someone has to
+#: throw knowingly. With it off the advisor is told the labels were withheld, so it does
+#: not read "<redacted>" as a category that exists in the data.
+LLM_SEND_CATEGORY_LABELS = _bool("LLM_SEND_CATEGORY_LABELS", False)
+
+#: Whether an identical payload reuses the previous answer. This is what keeps the
+#: product deterministic: the same file and the same goal produce the same plan, rather
+#: than a plan that depends on when it was asked for.
+LLM_CACHE_ENABLED = _bool("LLM_CACHE_ENABLED", True)

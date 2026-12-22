@@ -314,7 +314,7 @@ def test_a_tree_model_is_explained_with_genuine_shap(family: str) -> None:
 
     X, y = _classification()
     X_train, y_train, X_test, y_test = _split(X, y)
-    model = training._estimators(True, 42)[family]
+    model = training.estimators_for(True, 42)[family]
     model.fit(X_train, y_train)
 
     out = explainability.explain_model(
@@ -335,7 +335,7 @@ def test_a_non_tree_model_falls_back_and_is_never_labelled_shap(family: str) -> 
     no field in the payload may suggest that it is."""
     X, y = _classification(n=200)
     X_train, y_train, X_test, y_test = _split(X, y, at=150)
-    model = training._estimators(True, 42)[family]
+    model = training.estimators_for(True, 42)[family]
     model.fit(X_train, y_train)
 
     out = explainability.explain_model(
@@ -354,7 +354,7 @@ def test_the_explanation_states_its_sampling() -> None:
     """PRD.md §10 asks for 1,000 rows *with the sampling stated*."""
     X, y = _classification(n=1600)
     X_train, y_train, X_test, y_test = _split(X, y, at=400)
-    model = training._estimators(True, 42)["decision_tree"]
+    model = training.estimators_for(True, 42)["decision_tree"]
     model.fit(X_train, y_train)
 
     out = explainability.explain_model(
@@ -370,7 +370,7 @@ def test_the_explanation_states_its_sampling() -> None:
 def test_importances_are_ranked_and_finite() -> None:
     X, y = _classification()
     X_train, y_train, X_test, y_test = _split(X, y)
-    model = training._estimators(True, 42)["random_forest"]
+    model = training.estimators_for(True, 42)["random_forest"]
     model.fit(X_train, y_train)
 
     out = explainability.explain_model(

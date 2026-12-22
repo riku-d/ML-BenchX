@@ -213,6 +213,7 @@ export function Dialog({
   footer,
   width = "max-w-lg",
   tone = "neutral",
+  flush = false,
 }: {
   open: boolean;
   onClose: () => void;
@@ -221,6 +222,16 @@ export function Dialog({
   footer?: ReactNode;
   width?: string;
   tone?: "neutral" | "warn" | "danger";
+  /**
+   * Give the body a fixed height and no padding of its own.
+   *
+   * The default dialog grows to its content and scrolls past `max-h-[86vh]`, which is
+   * right for a paragraph and a pair of buttons. It cannot hold a code editor: Monaco
+   * measures the box it is given, and a box defined by its content is a box with no
+   * height. `flush` turns the panel into a flex column with a settled height, so a
+   * child can fill it.
+   */
+  flush?: boolean;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -281,10 +292,12 @@ export function Dialog({
         aria-modal="true"
         aria-label={typeof title === "string" ? title : undefined}
         tabIndex={-1}
-        className={`rise relative max-h-[86vh] w-full overflow-y-auto rounded-xl border bg-surface
-          shadow-2xl focus:outline-none ${accentBorder} ${width}`}
+        className={`rise relative w-full rounded-xl border bg-surface shadow-2xl
+          focus:outline-none ${accentBorder} ${width} ${
+            flush ? "flex h-[90vh] flex-col overflow-hidden" : "max-h-[86vh] overflow-y-auto"
+          }`}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-line px-5 py-4">
+        <div className="flex shrink-0 items-start justify-between gap-4 border-b border-line px-5 py-4">
           <h2 className="font-display text-[17px] leading-snug font-semibold text-text">{title}</h2>
           <button
             onClick={onClose}
@@ -294,7 +307,7 @@ export function Dialog({
             <X size={16} />
           </button>
         </div>
-        <div className="px-5 py-4">{children}</div>
+        <div className={flush ? "min-h-0 flex-1 overflow-hidden" : "px-5 py-4"}>{children}</div>
         {footer && (
           <div className="flex flex-wrap justify-end gap-2 border-t border-line px-5 py-4">
             {footer}

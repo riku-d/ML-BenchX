@@ -135,6 +135,20 @@ class ColumnPlan(BaseModel):
     #: worth transforming, a leak, an identifier.
     warning: dict[str, Any] | None = None
 
+    #: Where this column's action came from. ``measured`` is the deterministic
+    #: planner's own decision and is the default, so a plan built without the advisory
+    #: layer is labelled correctly without anyone setting anything. ``advised`` means an
+    #: advisory proposal was checked against this column's own alternatives and adopted;
+    #: ``overridden`` means the user changed it afterwards. Three words rather than a
+    #: boolean because "did a model touch this" and "did a person touch this" are
+    #: different questions and a reader deserves both answers.
+    provenance: Literal["measured", "advised", "overridden"] = "measured"
+
+    #: The advisor's own sentence about this column, kept verbatim and kept separate
+    #: from ``reason``. ``reason`` is derived from the fitted numbers; this is not, and
+    #: merging them would make a model's sentence indistinguishable from a measurement.
+    advisor_reason: str | None = None
+
     #: Whether a missing-indicator column is added alongside this one.
     add_indicator: bool = False
     #: Categories below the rare threshold, collapsed to "Other".
@@ -175,6 +189,14 @@ class PreprocessingPlan(BaseModel):
     #: Rows dropped before the split, and why.
     prepared: dict[str, Any] = Field(default_factory=dict)
 
+    #: What the advisory layer contributed, if it was consulted. ``None`` when it was
+    #: off, unavailable, or failed — which are the same thing from the plan's point of
+    #: view, because in all three cases every decision here was measured.
+    #:
+    #: Stored inside the plan document, which is a JSON column, so this needs no
+    #: migration. Confirmed against ``db.Plan.document`` rather than assumed.
+    advisor: dict[str, Any] | None = None
+
     def for_column(self, name: str) -> ColumnPlan | None:
         return next((c for c in self.columns if c.column == name), None)
 
@@ -202,6 +224,8 @@ class PreprocessingPlan(BaseModel):
                 f"{plan.kind} values. Choose one of: {', '.join(allowed)}."
             )
         plan.action = action  # type: ignore[assignment]
+        # A user's edit supersedes whatever the action came from, advisory or measured.
+        plan.provenance = "overridden"
         plan.params = params or {}
         plan.overridden = True
         plan.reason = f"You chose {_ACTION_LABELS.get(action, action)} for this column."
@@ -534,16 +558,30 @@ def propose(
                 entry.reason = "Two distinct values, so a single 0/1 column says it all."
             elif effective_levels <= options.onehot_max_cardinality:
                 entry.action = "encode_onehot"
+                # The sentence has to quote the number the decision was made on, which
+                # is `effective_levels`, not `n_unique`. Quoting the raw count read
+                # "249 distinct values, so one column per value is affordable" on a
+                # file where 244 of those values collapse into one — false on its own
+                # terms, and contradicted by the very next sentence about grouping.
                 entry.reason = (
-                    f"{n_unique} distinct values, so one column per value is affordable "
+                    f"{n_unique} distinct values, but only {effective_levels} of them "
+                    "are common enough to keep apart, so one column each is affordable "
                     "and avoids implying the categories have an order."
+                    if rare
+                    else f"{n_unique} distinct values, so one column per value is "
+                    "affordable and avoids implying the categories have an order."
                 )
             else:
                 entry.action = "encode_target"
                 entry.reason = (
-                    f"{n_unique} distinct values — one column each would swamp the "
+                    f"{n_unique} distinct values, {effective_levels} of them common "
+                    "enough to keep apart — one column each would still swamp the "
                     "model. Each value becomes the average outcome recorded for it, "
                     "cross-fitted so no row informs its own encoded value."
+                    if rare
+                    else f"{n_unique} distinct values — one column each would swamp "
+                    "the model. Each value becomes the average outcome recorded for "
+                    "it, cross-fitted so no row informs its own encoded value."
                 )
 
             if rare:

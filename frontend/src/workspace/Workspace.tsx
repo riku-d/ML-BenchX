@@ -12,11 +12,12 @@
  * want depends entirely on whether you are reading code or reading rows.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
   ChevronDown,
+  Code2,
   Database,
   Download,
   FileCode2,
@@ -27,7 +28,6 @@ import {
   Sparkles,
 } from "lucide-react";
 import {
-  ApiError,
   api,
   type Compilation,
   type ImpactReport,
@@ -35,21 +35,23 @@ import {
   type StepId,
   type Workspace as WorkspaceState,
 } from "../api";
-import { Badge, Button, Dialog, ScoreRing, Segmented, Spinner } from "../components/ui";
+import { Badge, Button, Dialog, ScoreRing, Spinner } from "../components/ui";
 import { resolveViewMode, type ViewMode } from "../explain/viewMode";
 import { PipelinePanel } from "./PipelinePanel";
-import { CodePanel } from "./CodePanel";
 import { InsightsPanel } from "./InsightsPanel";
 import { BottomDock } from "./BottomDock";
+import { useWorkspaceSession } from "./useWorkspaceSession";
+import { openCodeWindow } from "./codeWindow";
 
-/** Narrated phases during a compile. The server does not stream, so these are paced. */
-const COMPILE_PHASES = [
-  "Preparing the sandbox",
-  "Validating the code",
-  "Running preprocessing",
-  "Analysing the result",
-  "Scoring dataset health",
-];
+/**
+ * The editor, loaded the first time a reader asks for it.
+ *
+ * Shares its chunk with the `#/code/{id}` route in `App.tsx`, so a reader who opens the
+ * window and a reader who gets the dialog fetch the same thing, once.
+ */
+const CodeDialog = lazy(() =>
+  import("./CodeSurface").then((module) => ({ default: module.CodeDialog })),
+);
 
 const DOWNLOADS: { key: string; label: string; note: string; needsCompile: boolean }[] = [
   { key: "processed", label: "Processed dataset", note: "CSV", needsCompile: true },
@@ -111,7 +113,117 @@ function DownloadMenu({ workspace }: { workspace: WorkspaceState }) {
   );
 }
 
-function CompileOverlay({ phase }: { phase: number }) {
+/**
+ * The one control that opens the editor, and the only place the code's state is shown.
+ *
+ * The editor used to hold a column, so "you have changes that have not been run" and
+ * "your code is now the source of truth" could sit in the header as plain badges and a
+ * reader could look across and see what they meant. Behind a control, a badge on its own
+ * would be a notice about something invisible.
+ *
+ * So both states are drawn *on the control that acts on them*: the button takes a
+ * warning edge and a dot, and the words stay beside it. That is louder than before, not
+ * quieter — the state is now attached to the thing you press to deal with it.
+ */
+function CodeControl({
+  workspace,
+  windowOpen,
+  onOpen,
+}: {
+  workspace: WorkspaceState;
+  /** True while the editor has a window of its own, so the button focuses rather than opens. */
+  windowOpen: boolean;
+  onOpen: () => void;
+}) {
+  const uncompiled = workspace.has_uncompiled_changes;
+  const diverged = workspace.code_is_authoritative;
+
+  return (
+    <div className="flex shrink-0 items-center gap-1.5">
+      <Button
+        size="sm"
+        variant="ghost"
+        onClick={onOpen}
+        aria-haspopup="dialog"
+        title={
+          windowOpen
+            ? "Bring the editor's window to the front"
+            : "Open pipeline.py in its own window"
+        }
+        className={
+          uncompiled || diverged
+            ? "border border-[color-mix(in_oklab,var(--color-warn)_45%,transparent)] text-warn hover:text-warn"
+            : ""
+        }
+      >
+        <Code2 size={12} />
+        <span className="hidden sm:inline">Modify code</span>
+        {uncompiled && <span className="ml-0.5 h-1.5 w-1.5 rounded-full bg-warn" aria-hidden />}
+      </Button>
+
+      {/* The words, from xl only.
+
+          Not a demotion: the button beside them carries the same state at every width —
+          a warning edge for either condition and a dot for an uncompiled change — and
+          the pipeline panel states the hand-edited case in a full sentence in the
+          reader's way. These are the elaboration, and they are the first thing to give
+          up when the room runs out.
+
+          xl rather than lg, and that is a measurement. At 1024 this header already
+          filled its width exactly before the editor's control existed (audit F1), and it
+          clips rather than scrolls, so anything added there pushes the Compile button off
+          the end where nothing can reach it. Measured at 1024 with both states showing:
+          208px over and "Compile pipeline" unreachable, against 0px over and its right
+          edge at 1012 with the badges held back to xl.
+
+          Wrapped in a span rather than given `hidden` directly, because `hidden` on a
+          `Badge` does nothing: the component's own base class carries `inline-flex`, and
+          Tailwind emits `inline-flex` after `hidden`, so the badge wins and stays
+          visible. The header's previous `hidden ... lg:inline-flex` on the authoritative
+          badge had the same defect and never hid anything. */}
+      {uncompiled && (
+        <span className="hidden shrink-0 xl:inline-flex">
+          <Badge tone="warn">uncompiled changes</Badge>
+        </span>
+      )}
+      {diverged && (
+        <span className="hidden shrink-0 xl:inline-flex">
+          <Badge tone="warn">
+            <FileCode2 size={9} /> code is authoritative
+          </Badge>
+        </span>
+      )}
+      {windowOpen && (
+        <span className="hidden font-mono text-[10.5px] text-faint xl:inline">
+          open in a window
+        </span>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Shown while the sandbox runs the pipeline.
+ *
+ * This used to narrate five phases — "Preparing the sandbox", "Validating the code" and
+ * so on — advanced by a timer every 420ms. None of them was real. The server reports
+ * nothing during a compile and cannot: this path runs the user's own Python in a
+ * subprocess and collects its output when the process exits, so there is no per-step
+ * fact to report and no honest way to invent one. A tool whose argument is that it shows
+ * you what it is doing cannot afford a progress list that is pretending.
+ *
+ * What is left is what is true: it is running, and this is how long it has been running.
+ * The elapsed count is the one number nobody has to take on trust. The run step on the
+ * plan screen is the surface that genuinely streams; see `RunTheatre`.
+ */
+function CompileOverlay() {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    const start = Date.now();
+    const timer = setInterval(() => setElapsed(Date.now() - start), 100);
+    return () => clearInterval(timer);
+  }, []);
+
   return (
     <div className="fade absolute inset-0 z-40 flex items-center justify-center bg-void/75 backdrop-blur-sm">
       <div className="panel w-[320px] p-5">
@@ -119,30 +231,17 @@ function CompileOverlay({ phase }: { phase: number }) {
           <Spinner size={15} />
           <span className="font-display text-[15px] text-text">Compiling pipeline</span>
         </div>
-        <div className="sweep relative mt-4 h-1 overflow-hidden rounded-full bg-sunken">
-          <div
-            className="h-full rounded-full bg-accent transition-[width] duration-400"
-            style={{ width: `${((phase + 1) / COMPILE_PHASES.length) * 100}%` }}
-          />
-        </div>
-        <ul className="mt-4 space-y-1.5">
-          {COMPILE_PHASES.map((text, index) => (
-            <li key={text} className="flex items-center gap-2 text-[12.5px]">
-              <span
-                className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border text-[8px] ${
-                  index < phase
-                    ? "border-good bg-good/15 text-good"
-                    : index === phase
-                      ? "border-accent text-accent"
-                      : "border-line-strong text-faint"
-                }`}
-              >
-                {index < phase ? "✓" : index === phase ? "●" : ""}
-              </span>
-              <span className={index <= phase ? "text-text" : "text-faint"}>{text}</span>
-            </li>
-          ))}
-        </ul>
+        {/* Indeterminate, and shaped like it: a sweep carries no claim about how far
+            along this is, where a filling bar would. */}
+        <div className="sweep relative mt-4 h-1 overflow-hidden rounded-full bg-sunken" />
+        <p className="mt-3.5 text-[12.5px] text-muted">
+          Running your pipeline in the sandbox ·{" "}
+          <span className="tabular-nums text-text">{(elapsed / 1000).toFixed(1)}s</span>
+        </p>
+        <p className="mt-1.5 text-[11px] text-faint">
+          The sandbox reports its output when the run ends, so there is nothing to show
+          step by step here.
+        </p>
       </div>
     </div>
   );
@@ -237,12 +336,24 @@ export function Workspace({
   /** Called once the dataset and everything derived from it has been removed. */
   onDeleted: () => void;
 }) {
-  const [workspace, setWorkspace] = useState<WorkspaceState | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [compiling, setCompiling] = useState(false);
-  const [phase, setPhase] = useState(0);
-  const [banner, setBanner] = useState<Compilation | null>(null);
-  const [jumpToLine, setJumpToLine] = useState<number | null>(null);
+  // The workspace, and every action that changes it, live in the session hook — which
+  // is also what the editor's own window uses, so the two cannot drift apart.
+  const {
+    workspace,
+    loadError,
+    compiling,
+    banner,
+    dismissBanner,
+    compile,
+    saveCode,
+    resetCode,
+    changeConfig,
+    restore,
+    jumpToLine,
+    marker,
+    requestJump,
+  } = useWorkspaceSession(datasetId);
+
   const [insightsOpen, setInsightsOpen] = useState(true);
   const [mobileTab, setMobileTab] = useState<"pipeline" | "code" | "insights" | "data">("pipeline");
   const [dockHeight, setDockHeight] = useState(240);
@@ -255,34 +366,12 @@ export function Workspace({
   const [impact, setImpact] = useState<ImpactReport | null>(null);
   const [impactLoading, setImpactLoading] = useState(false);
 
-  // ------------------------------------------------------------------- loading
-  useEffect(() => {
-    // Ignore the answer once this effect is superseded — by StrictMode's second mount in
-    // development, or by switching dataset — so a stale reply cannot overwrite the current one.
-    let current = true;
-    api
-      .openWorkspace(datasetId)
-      .then((opened) => {
-        if (current) setWorkspace(opened);
-      })
-      .catch((caught) => {
-        if (current)
-          setLoadError(caught instanceof ApiError ? caught.message : "Could not open the workspace.");
-      });
-    return () => {
-      current = false;
-    };
-  }, [datasetId]);
-
-  useEffect(() => {
-    if (!compiling) return;
-    setPhase(0);
-    const timer = setInterval(
-      () => setPhase((current) => Math.min(current + 1, COMPILE_PHASES.length - 1)),
-      420,
-    );
-    return () => clearInterval(timer);
-  }, [compiling]);
+  // Where the editor is, if it is anywhere. A window the reader opened is remembered so
+  // that asking again focuses it rather than opening a second one; the dialog is only
+  // reached when the browser refused that window.
+  const codeWindowRef = useRef<Window | null>(null);
+  const [codeDialogOpen, setCodeDialogOpen] = useState(false);
+  const [codeWindowOpen, setCodeWindowOpen] = useState(false);
 
   // Put the resolved layout in the URL once, so a reload or a shared link lands in the
   // same one. `remember: false` — this is the default being written down, not a choice
@@ -292,30 +381,7 @@ export function Workspace({
     onViewChange(resolveViewMode(null, workspace.code_is_authoritative), false);
   }, [view, workspace, onViewChange]);
 
-  // Warn before leaving with work that has not been run.
-  useEffect(() => {
-    if (!workspace?.has_uncompiled_changes) return;
-    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [workspace?.has_uncompiled_changes]);
-
   // ------------------------------------------------------------------- actions
-  const changeConfig = useCallback(
-    async (next: PipelineConfig, summary = "") => {
-      if (!workspace) return;
-      // Show the new configuration at once and reconcile with the server's answer.
-      // A toggle that waits on a round trip before moving feels broken.
-      setWorkspace({ ...workspace, config: next });
-      try {
-        setWorkspace(await api.updateConfig(workspace.id, next, summary));
-      } catch {
-        setWorkspace(await api.readWorkspace(workspace.id));
-      }
-    },
-    [workspace],
-  );
-
   const requestToggle = useCallback(
     async (step: StepId, enabled: boolean) => {
       if (!workspace) return;
@@ -328,11 +394,10 @@ export function Workspace({
         // If the preview cannot be produced, apply the change rather than blocking the
         // user behind a warning we failed to compute.
         setPendingToggle(null);
-        const next = {
+        void changeConfig({
           ...workspace.config,
           [step]: { ...workspace.config[step], enabled },
-        } as PipelineConfig;
-        void changeConfig(next);
+        } as PipelineConfig);
       } finally {
         setImpactLoading(false);
       }
@@ -343,52 +408,93 @@ export function Workspace({
   const confirmToggle = useCallback(() => {
     if (!workspace || !pendingToggle) return;
     const { step, enabled } = pendingToggle;
-    const next = {
-      ...workspace.config,
-      [step]: { ...workspace.config[step], enabled },
-    } as PipelineConfig;
     setPendingToggle(null);
     setImpact(null);
-    void changeConfig(next);
+    void changeConfig({
+      ...workspace.config,
+      [step]: { ...workspace.config[step], enabled },
+    } as PipelineConfig);
   }, [workspace, pendingToggle, changeConfig]);
 
-  const compile = useCallback(async () => {
-    if (!workspace || compiling) return;
-    setCompiling(true);
-    setBanner(null);
-    try {
-      const { compilation, workspace: updated } = await api.compile(workspace.id, "auto");
-      setWorkspace(updated);
-      setBanner(compilation);
-      if (compilation.status === "success") {
-        setTimeout(() => setBanner(null), 7000);
-      }
-    } catch (caught) {
-      setLoadError(caught instanceof ApiError ? caught.message : "The compile request failed.");
-    } finally {
-      setCompiling(false);
+  /**
+   * Open the editor: its own window if the browser allows one, the dialog if not.
+   *
+   * The choice is made here and not offered to the reader, because they asked to edit
+   * their code and not to choose a presentation. A refused pop-up is silent — nothing
+   * is thrown and nothing is reported — so the refusal is read off what `window.open`
+   * returned, and the dialog takes over with no message.
+   */
+  const openCode = useCallback(() => {
+    const existing = codeWindowRef.current;
+    if (existing && !existing.closed) {
+      existing.focus();
+      return;
     }
-  }, [workspace, compiling]);
+    const opened = openCodeWindow(datasetId);
+    if (opened) {
+      codeWindowRef.current = opened;
+      setCodeWindowOpen(true);
+      setCodeDialogOpen(false);
+    } else {
+      codeWindowRef.current = null;
+      setCodeWindowOpen(false);
+      setCodeDialogOpen(true);
+    }
+    onViewChange("code", true);
+  }, [datasetId, onViewChange]);
 
-  const saveCode = useCallback(
-    async (code: string) => {
-      if (!workspace) return;
-      setWorkspace(await api.updateCode(workspace.id, code));
+  const closeCode = useCallback(() => {
+    setCodeDialogOpen(false);
+    onViewChange("explain", true);
+  }, [onViewChange]);
+
+  // A window the reader closed should stop being the thing "Modify code" focuses. There
+  // is no event for another window closing, so this watches — cheaply, and only while a
+  // window is actually open.
+  useEffect(() => {
+    if (!codeWindowOpen) return;
+    const timer = setInterval(() => {
+      if (codeWindowRef.current?.closed) {
+        codeWindowRef.current = null;
+        setCodeWindowOpen(false);
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [codeWindowOpen]);
+
+  // `#/workspace/{id}?view=code` opens with the editor already up, which is what that
+  // URL has always meant. Once only: re-opening it every time `view` changed would
+  // fight the reader who just closed it.
+  const autoOpened = useRef(false);
+  useEffect(() => {
+    if (autoOpened.current || !workspace || view !== "code") return;
+    autoOpened.current = true;
+    openCode();
+  }, [workspace, view, openCode]);
+
+  /**
+   * Send the editor to a line, opening it first if it is not up yet.
+   *
+   * When the editor is already up this is one message and it arrives. When it is not,
+   * the surface has to mount and Monaco has to load first, and a line sent before that
+   * lands nowhere — the panel reacts to the value changing, and at that moment there is
+   * no editor to move. So the request is repeated a few times over the next couple of
+   * seconds and the first one that finds a mounted editor wins. Repeating is cheap;
+   * a handshake for this would be a protocol for a scroll position.
+   */
+  const jumpTo = useCallback(
+    (line: number) => {
+      const alreadyOpen =
+        codeDialogOpen || Boolean(codeWindowRef.current && !codeWindowRef.current.closed);
+      if (!alreadyOpen) openCode();
+      requestJump(line);
+      if (alreadyOpen) return;
+      const retries = [300, 900, 1800].map((delay) =>
+        setTimeout(() => requestJump(line), delay),
+      );
+      return () => retries.forEach(clearTimeout);
     },
-    [workspace],
-  );
-
-  const resetCode = useCallback(async () => {
-    if (!workspace) return;
-    setWorkspace(await api.resetCode(workspace.id));
-  }, [workspace]);
-
-  const restore = useCallback(
-    async (entryId: number) => {
-      if (!workspace) return;
-      setWorkspace(await api.restore(workspace.id, entryId));
-    },
-    [workspace],
+    [codeDialogOpen, openCode, requestJump],
   );
 
   // Drag the dock's top edge to resize it.
@@ -428,27 +534,26 @@ export function Workspace({
     );
   }
 
-  const mode = view ?? resolveViewMode(null, workspace.code_is_authoritative);
-  const explaining = mode === "explain";
-
   const health =
     workspace.latest_compilation?.status === "success"
       ? (workspace.latest_compilation.health_after as { score: number }).score
       : workspace.baseline_health.score;
 
-  // The inline error marker points at a line number. Once the code has changed since
-  // that run, that line is no longer the line that failed, so the marker is worse than
-  // nothing — it sends the reader to an innocent statement. The log keeps the failure
-  // as history; only the in-editor marker is retracted.
-  const compilationError =
-    workspace.latest_compilation?.status === "error" && !workspace.has_uncompiled_changes
-      ? workspace.latest_compilation.error
-      : null;
-
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-void">
       {/* ----------------------------------------------------------------- top bar */}
-      <header className="flex h-12 shrink-0 items-center gap-3 border-b border-line px-3">
+      {/* `overflow-x-auto` is for 375px, where this row's content is about 665px wide.
+          Without it the overflow is `visible`, the document does not scroll (an
+          ancestor clips it), and the right-hand end of the header is simply
+          unreachable — which at that width meant the health score and the sandbox
+          indicator could not be seen at all. The latter is a stated product guarantee:
+          "the product must keep reporting which layer is actually active — the top bar
+          shows it" (docs/PRODUCT.md). A guarantee that holds only above some width is
+          not one. At desktop widths scrollWidth equals clientWidth and this changes
+          nothing. `overscroll-x-contain` so a sideways flick on a trackpad does not
+          escape into browser back-navigation. */}
+      <header className="flex h-12 shrink-0 items-center gap-3 overflow-x-auto
+        overscroll-x-contain border-b border-line px-3">
         <button
           onClick={onExit}
           className="font-display text-[14px] font-semibold tracking-tight text-text transition-colors hover:text-accent"
@@ -486,43 +591,11 @@ export function Workspace({
           Delete dataset
         </Button>
 
-        {/* Which layout, not which features: both modes hold every panel, and only the
-            column widths differ.
-
-            Shown from xl, not lg, and that is a measurement rather than a preference.
-            At 1024px this header already fills its width exactly — 1024 of 1024 used —
-            and it clips rather than scrolls (audit F1), so adding a 107px control there
-            pushed 63px of the Compile button off the end where nothing could reach it.
-            Below xl the choice is still reachable through the `view` parameter in the
-            URL and through the remembered preference; it gets a visible control here
-            once F1 is fixed and the header can give up the room. */}
-        <div className="ml-1 hidden shrink-0 xl:block">
-          <Segmented
-            size="sm"
-            label="Workspace layout"
-            value={mode}
-            onChange={(next) => onViewChange(next, true)}
-            options={[
-              {
-                value: "explain",
-                label: "Explain",
-                hint: "Give the centre to the pipeline, where each step explains itself",
-              },
-              { value: "code", label: "Code", hint: "Give the centre to the editor" },
-            ]}
-          />
-        </div>
-
-        {workspace.has_uncompiled_changes && (
-          <Badge tone="warn" className="shrink-0">
-            <span className="h-1 w-1 rounded-full bg-warn" /> uncompiled changes
-          </Badge>
-        )}
-        {workspace.code_is_authoritative && (
-          <Badge tone="warn" className="hidden shrink-0 lg:inline-flex">
-            <FileCode2 size={9} /> code is authoritative
-          </Badge>
-        )}
+        <CodeControl
+          workspace={workspace}
+          windowOpen={codeWindowOpen}
+          onOpen={openCode}
+        />
 
         <div className="ml-auto flex items-center gap-2">
           <button
@@ -579,14 +652,22 @@ export function Workspace({
         ).map(([key, label]) => (
           <button
             key={key}
-            onClick={() => setMobileTab(key)}
-            aria-current={mobileTab === key}
+            /* "Code" is no longer a pane to switch to — it opens the editor, like the
+               header control does. It stays in the row because on a phone this bar is
+               the whole navigation, and taking the editor out of it would hide it. */
+            onClick={() => (key === "code" ? openCode() : setMobileTab(key))}
+            aria-current={key !== "code" && mobileTab === key}
             className={`relative flex-1 py-2.5 text-[12.5px] font-medium transition-colors ${
-              mobileTab === key ? "text-text" : "text-muted"
+              key !== "code" && mobileTab === key ? "text-text" : "text-muted"
             }`}
           >
-            {label}
-            {mobileTab === key && (
+            <span className="inline-flex items-center gap-1">
+              {label}
+              {key === "code" && workspace.has_uncompiled_changes && (
+                <span className="h-1.5 w-1.5 rounded-full bg-warn" aria-hidden />
+              )}
+            </span>
+            {key !== "code" && mobileTab === key && (
               <span className="absolute inset-x-4 bottom-0 h-px bg-accent" aria-hidden />
             )}
           </button>
@@ -595,25 +676,25 @@ export function Workspace({
 
       {/* ------------------------------------------------------------- main area */}
       <div className="relative flex min-h-0 flex-1 flex-col">
-        {compiling && <CompileOverlay phase={phase} />}
+        {compiling && <CompileOverlay />}
 
         <div className="flex min-h-0 flex-1">
-          {/* pipeline — the centre column in Explain, a side column in Code */}
-          <aside
-            className={`w-full overflow-hidden border-line lg:border-r ${
-              explaining
-                ? "min-w-0 flex-1"
-                : "shrink-0 lg:w-[290px] xl:w-[320px]"
-            } ${mobileTab === "pipeline" ? "block" : "hidden lg:block"}`}
+          {/* pipeline — now the centre of the workspace.
+
+              The editor used to sit between this and the insights panel at every width.
+              With it behind a control, the panel that explains what is being done to the
+              data is the widest thing on screen, which is the arrangement the product's
+              claim asks for. Phase 3 puts the live preprocessing view in this space
+              above the steps. */}
+          <main
+            className={`min-w-0 flex-1 overflow-hidden border-line lg:border-r ${
+              mobileTab === "pipeline" ? "block" : "hidden lg:block"
+            }`}
           >
             <PipelinePanel
               workspace={workspace}
-              roomy={explaining}
-              onJumpToLine={(line) => {
-                setJumpToLine(line);
-                setMobileTab("code");
-                setTimeout(() => setJumpToLine(null), 100);
-              }}
+              roomy
+              onJumpToLine={jumpTo}
               onConfigChange={changeConfig}
               onRequestImpact={requestToggle}
               impact={pendingToggle ? impact : null}
@@ -623,25 +704,6 @@ export function Workspace({
                 setPendingToggle(null);
                 setImpact(null);
               }}
-            />
-          </aside>
-
-          {/* code — never hidden in either mode, only narrower in Explain */}
-          <main
-            className={`${
-              explaining
-                ? "w-full shrink-0 lg:w-[380px] xl:w-[460px]"
-                : "min-w-0 flex-1"
-            } ${mobileTab === "code" ? "block" : "hidden lg:block"}`}
-          >
-            <CodePanel
-              workspace={workspace}
-              compiling={compiling}
-              error={compilationError}
-              jumpToLine={jumpToLine}
-              onCodeChange={saveCode}
-              onReset={resetCode}
-              onCompile={compile}
             />
           </main>
 
@@ -675,19 +737,35 @@ export function Workspace({
           <div className="h-[calc(100%-4px)]">
             <BottomDock
               workspace={workspace}
-              onJumpToLine={(line) => {
-                setJumpToLine(line);
-                setMobileTab("code");
-                // Reset so the same line can be requested again later.
-                setTimeout(() => setJumpToLine(null), 100);
-              }}
+              onJumpToLine={jumpTo}
               onRestore={restore}
             />
           </div>
         </div>
       </div>
 
-      {banner && <CompileResult compilation={banner} onDismiss={() => setBanner(null)} />}
+      {banner && <CompileResult compilation={banner} onDismiss={dismissBanner} />}
+
+      {/* The fallback surface. Only ever mounted when the browser refused the window,
+          so the editor's chunk is still not fetched for a reader who never opens it. */}
+      {codeDialogOpen && (
+        <Suspense fallback={null}>
+          <CodeDialog
+            workspace={workspace}
+            compiling={compiling}
+            jumpToLine={jumpToLine}
+            error={marker}
+            onCodeChange={saveCode}
+            onReset={resetCode}
+            onCompile={compile}
+            onClose={closeCode}
+            onPopOut={() => {
+              setCodeDialogOpen(false);
+              openCode();
+            }}
+          />
+        </Suspense>
+      )}
 
       <Dialog
         open={confirmDelete}

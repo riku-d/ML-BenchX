@@ -25,12 +25,16 @@ cannot be explained is not.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
+import re
+import time
 import zipfile
-from typing import Any
+from typing import Any, AsyncIterator
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -41,11 +45,14 @@ from app.db import (
     Plan,
     PreprocessingRun,
     Run,
+    SessionLocal,
+    TrainingJob,
     Workspace,
     get_session,
 )
+from app import config, progress
 from app.plan import ACTIONS_FOR_KIND
-from app.services import planning, results
+from app.services import advisor, jobs, planning, results, training_job
 from app.services.ingest import IngestError, IngestResult, read_upload
 from app.storage import StorageError, get_storage
 
@@ -64,6 +71,19 @@ class ProposeRequest(BaseModel):
     target: str | None = Field(default=None, description="Name the column directly.")
     options: dict[str, Any] | None = Field(
         default=None, description="Overrides for the pipeline-wide options."
+    )
+
+
+class RunRequest(BaseModel):
+    """Options for one execution. Everything here is optional; the plan decides the rest."""
+
+    stream: str | None = Field(
+        default=None,
+        description=(
+            "A token the caller has already subscribed to at /api/progress/{token}, so "
+            "it can watch this run from its first event. The run also publishes to its "
+            "own id either way."
+        ),
     )
 
 
@@ -227,8 +247,17 @@ def propose_plan(
 
     ingested = _ingest(dataset)
     try:
-        plan = planning.propose_for_dataset(
-            ingested, goal=body.goal, target=body.target, options=options
+        # The advisory layer is consulted here and nowhere else in the request path.
+        # It cannot fail this call: `propose_with_advice` builds the deterministic plan
+        # first and returns it unchanged if the advisor is off, absent or broken.
+        plan, _advice = planning.propose_with_advice(
+            ingested,
+            session,
+            dataset_id=dataset.id,
+            goal=body.goal,
+            target=body.target,
+            options=options,
+            filename=dataset.filename or "",
         )
     except planning.PlanningError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -312,7 +341,11 @@ def edit_plan(
 
 
 @router.post("/api/plans/{plan_id}/run", status_code=201, summary="Execute a plan")
-def run_plan(plan_id: str, session: Session = Depends(get_session)) -> Any:
+def run_plan(
+    plan_id: str,
+    request: RunRequest | None = None,
+    session: Session = Depends(get_session),
+) -> Any:
     """Execute exactly this plan version, and store the run with its artifacts.
 
     Nothing is re-decided: the executor carries out the plan's column decisions and has
@@ -321,14 +354,131 @@ def run_plan(plan_id: str, session: Session = Depends(get_session)) -> Any:
     A run that fails is stored as ``failed`` with its error and still returns ``201`` —
     the run resource was created, and the user needs to be able to read why it did not
     finish. Callers check ``status``; a failed run has no artifacts to read.
+
+    ``stream`` is how a caller watches this happen. The call is synchronous, so the run
+    id — which is also a stream id — does not reach the caller until the work is over.
+    A caller that wants to see the run unfold subscribes to
+    ``GET /api/progress/{token}`` with a token of its own first, then passes that token
+    here. Without one the run still publishes to its own id, and
+    ``GET /api/runs/{id}/stream`` replays it afterwards.
     """
     plan_row = _get_plan(plan_id, session)
     dataset = _get_dataset(plan_row.dataset_id, session)
     ingested = _ingest(dataset)
 
-    run = planning.execute_plan(session, plan_row, ingested.frame, ingested)
+    token = (request or RunRequest()).stream
+    streams = (token,) if token else ()
+
+    run = planning.execute_plan(session, plan_row, ingested.frame, ingested, streams=streams)
     session.commit()
     return run_view(run)
+
+
+# --------------------------------------------------------------------------------------
+# Watching a run happen
+# --------------------------------------------------------------------------------------
+
+
+def _sse(event: dict[str, Any]) -> str:
+    """One Server-Sent Event frame.
+
+    ``id`` is the stream's sequence number, which is what the browser sends back as
+    ``Last-Event-ID`` when it reconnects, and what lets the replay below resume instead
+    of repeating.
+    """
+    return f"id: {event['seq']}\nevent: progress\ndata: {json.dumps(event, default=str)}\n\n"
+
+
+async def _events(stream_id: str, after: int, disconnected) -> AsyncIterator[str]:
+    """Yield everything this stream has said, then everything it says next.
+
+    Three ways this ends, and all three are ordinary: the run reports that it finished
+    or failed; the client goes away; or nothing happens for
+    :data:`~app.config.PROGRESS_STREAM_TIMEOUT_SECONDS`, which is the case where the
+    work the token names never started. The three settings are read through the module
+    rather than bound at import, so a test can shorten them without waiting out a real
+    timeout.
+    """
+    cursor = after
+    started = time.monotonic()
+    last_spoke = started
+
+    while True:
+        if await disconnected():
+            return
+
+        batch = progress.since(stream_id, cursor)
+        for event in batch:
+            cursor = event["seq"]
+            last_spoke = time.monotonic()
+            yield _sse(event)
+            if event.get("phase") == "run" and event.get("state") in {"finished", "failed"}:
+                return
+
+        now = time.monotonic()
+        if not batch and progress.is_done(stream_id):
+            # Everything was replayed and the terminal event was before our cursor:
+            # there is nothing more coming.
+            return
+        if now - started > config.PROGRESS_STREAM_TIMEOUT_SECONDS:
+            yield ": timed out waiting for this run\n\n"
+            return
+        if now - last_spoke >= config.PROGRESS_HEARTBEAT_SECONDS:
+            last_spoke = now
+            yield ": keep-alive\n\n"
+
+        await asyncio.sleep(config.PROGRESS_POLL_SECONDS)
+
+
+def _stream_response(stream_id: str, request: Request) -> StreamingResponse:
+    """The SSE response for one stream id."""
+    raw = request.headers.get("last-event-id", "0")
+    after = int(raw) if raw.isdigit() else 0
+    return StreamingResponse(
+        _events(stream_id, after, request.is_disconnected),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            # nginx buffers a streaming response by default, which turns an event stream
+            # into one long silence followed by everything at once.
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+#: A stream id is a run id or a caller's token. Constrained because it is a dictionary
+#: key in a process-wide map, and an unbounded one invites a caller to fill memory with
+#: distinct keys.
+_STREAM_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+@router.get("/api/runs/{run_id}/stream", summary="Watch or replay a run")
+def stream_run(run_id: str, request: Request, session: Session = Depends(get_session)) -> Any:
+    """Every event this run produced, then any it produces next.
+
+    A finished run replays from the buffer and the response closes; there is no
+    difference for the caller between watching and reading back, which is what keeps
+    one renderer able to do both.
+    """
+    _get_run(run_id, session)
+    return _stream_response(run_id, request)
+
+
+@router.get("/api/progress/{stream_id}", summary="Watch a run by a token of your own")
+def stream_token(stream_id: str, request: Request) -> Any:
+    """The same stream, named by a token the caller chose before the work began.
+
+    Deliberately not checked against anything: the token names work that has not started
+    yet, so there is nothing to look it up in. An unknown token is an empty stream that
+    closes on the timeout.
+    """
+    if not _STREAM_ID.match(stream_id):
+        raise HTTPException(
+            status_code=400,
+            detail="A stream token is 8 to 64 letters, digits, dashes or underscores.",
+        )
+    return _stream_response(stream_id, request)
 
 
 @router.get("/api/datasets/{dataset_id}/runs", summary="Runs for a dataset")
@@ -376,6 +526,142 @@ def train_run(run_id: str, session: Session = Depends(get_session)) -> Any:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     session.commit()
     return payload
+
+
+# --------------------------------------------------------------------------------------
+# Training as a job
+# --------------------------------------------------------------------------------------
+
+
+class TrainingJobRequest(BaseModel):
+    """Which executor should run this job."""
+
+    backend: str | None = Field(
+        default=None,
+        description=(
+            "'threads' to fit in this process, 'celery' to hand each family to a "
+            "worker. Omitted, the server's configured default is used."
+        ),
+    )
+
+
+@router.post(
+    "/api/runs/{run_id}/training-jobs",
+    status_code=202,
+    summary="Start training the six families as a job",
+)
+def start_training_job(
+    run_id: str,
+    request: TrainingJobRequest | None = None,
+    session: Session = Depends(get_session),
+) -> Any:
+    """Open a training job for this run and set it going.
+
+    Returns ``202`` as soon as the work is under way, with a job to watch — not when
+    the leaderboard is ready. ``POST /api/runs/{id}/train`` still does the whole thing
+    inside the request for a caller that wants exactly that; this is for one that would
+    rather see the six fits happen.
+
+    The answer is the same shape whichever executor runs it. A machine with no broker
+    gets threads and a job it can watch; a machine with workers gets the same job and
+    the same events from six processes.
+    """
+    run = _get_run(run_id, session)
+    try:
+        job = training_job.dispatch(session, run, (request or TrainingJobRequest()).backend)
+    except jobs.JobError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    session.commit()
+    return jobs.job_view(job)
+
+
+def _get_job(job_id: str, session: Session) -> TrainingJob:
+    job = session.get(TrainingJob, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"There is no training job {job_id!r}.")
+    return job
+
+
+@router.get("/api/training-jobs/{job_id}", summary="One training job")
+def read_training_job(job_id: str, session: Session = Depends(get_session)) -> Any:
+    """The job's current state. Poll this, or watch its stream."""
+    return jobs.job_view(_get_job(job_id, session))
+
+
+@router.get("/api/runs/{run_id}/training-jobs", summary="Training jobs for this run")
+def list_training_jobs(run_id: str, session: Session = Depends(get_session)) -> Any:
+    """Every training job of this run, newest first — successes and failures alike."""
+    _get_run(run_id, session)
+    rows = session.scalars(
+        select(TrainingJob)
+        .where(TrainingJob.run_id == run_id)
+        .order_by(TrainingJob.created_at.desc())
+    ).all()
+    return {"run_id": run_id, "jobs": [jobs.job_view(row) for row in rows]}
+
+
+async def _job_events(job_id: str, after: int, disconnected) -> AsyncIterator[str]:
+    """Yield a training job's narration, as its workers write it.
+
+    Reads the table rather than a memory buffer, because the events are written by
+    processes this one shares no memory with. Each poll opens its own short session: a
+    request-scoped one is closed when the handler returns, which for a streaming
+    response is before a single event has been sent.
+    """
+    cursor = after
+    started = time.monotonic()
+    last_spoke = started
+
+    while True:
+        if await disconnected():
+            return
+
+        session = SessionLocal()
+        try:
+            batch = jobs.events_since(session, job_id, cursor)
+        finally:
+            session.close()
+
+        for one in batch:
+            cursor = one["seq"]
+            last_spoke = time.monotonic()
+            yield _sse(one)
+            if jobs.is_terminal(one):
+                return
+
+        now = time.monotonic()
+        if now - started > config.PROGRESS_STREAM_TIMEOUT_SECONDS:
+            yield ": timed out waiting for this job\n\n"
+            return
+        if now - last_spoke >= config.PROGRESS_HEARTBEAT_SECONDS:
+            last_spoke = now
+            yield ": keep-alive\n\n"
+
+        await asyncio.sleep(config.PROGRESS_POLL_SECONDS)
+
+
+@router.get("/api/training-jobs/{job_id}/stream", summary="Watch or replay a training job")
+def stream_training_job(
+    job_id: str, request: Request, session: Session = Depends(get_session)
+) -> Any:
+    """Every event this job produced, then any it produces next.
+
+    A finished job replays from the table and closes, exactly as a run's stream does, so
+    one renderer can watch either and a job that finished while nobody was looking is
+    not lost.
+    """
+    _get_job(job_id, session)
+    raw = request.headers.get("last-event-id", "0")
+    after = int(raw) if raw.isdigit() else 0
+    return StreamingResponse(
+        _job_events(job_id, after, request.is_disconnected),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/api/runs/{run_id}/models", summary="The leaderboard for this run")
@@ -690,3 +976,87 @@ def delete_dataset(dataset_id: str, session: Session = Depends(get_session)) -> 
         # and a caller that is cleaning up needs to know they are still there.
         "artifacts_orphaned": orphaned,
     }
+
+
+# --------------------------------------------------------------------------------------
+# The advisory layer
+# --------------------------------------------------------------------------------------
+
+
+@router.get("/api/advisor/status", summary="Whether the advisory layer is in use")
+def advisor_status(session: Session = Depends(get_session)) -> Any:
+    """Report whether the advisor is available, and what it has cost so far.
+
+    Returns counts and a sentence. It never returns the API key, any part of it, or
+    anything from which it could be reconstructed — `available` is a boolean derived
+    from the key's presence, and that is the only thing in this response the key
+    influences.
+    """
+    return advisor.status(session)
+
+
+@router.post(
+    "/api/datasets/{dataset_id}/advisor/dismiss",
+    summary="Go back to the measured target",
+)
+def dismiss_advice(
+    dataset_id: str, session: Session = Depends(get_session)
+) -> Any:
+    """Revert to the target the deterministic detector chose, and stop re-offering.
+
+    This is the revert that C5 requires: an advisory decision a user disagrees with must
+    be undoable in one action, and the deterministic answer is always computed and
+    recorded precisely so that this is possible without re-running anything.
+
+    A new plan version is written rather than the current one edited, for the same
+    reason every other edit writes one — a user who dismisses advice and then changes
+    their mind still has the plan that took it.
+    """
+    dataset = _get_dataset(dataset_id, session)
+    current = planning.current_plan(session, dataset_id)
+    if current is None:
+        raise HTTPException(
+            status_code=404, detail="There is no plan for this dataset to revert."
+        )
+
+    block = (current.document or {}).get("advisor") or {}
+    measured = (block.get("target") or {}).get("deterministic")
+    if not measured:
+        raise HTTPException(
+            status_code=400,
+            detail="This plan was measured from your file; there is no advice to dismiss.",
+        )
+
+    ingested = _ingest(dataset)
+    try:
+        plan = planning.propose_for_dataset(
+            ingested, goal="", target=measured, options=None
+        )
+    except planning.PlanningError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    plan.advisor = {
+        "available": block.get("available", False),
+        "used": False,
+        "dismissed": True,
+        "reason": (
+            f"You went back to {measured}, the column measured from your file. The "
+            "advisor is not consulted again for this dataset unless you ask."
+        ),
+        "model": "",
+        "cached": False,
+        "latency_ms": 0,
+        "tokens": {"prompt": 0, "response": 0},
+        "narrative": "",
+        "warnings": [],
+        "flagged": {},
+        "decisions": [],
+        "target": {
+            "deterministic": measured,
+            "adopted": measured,
+            "proposed": (block.get("target") or {}).get("proposed"),
+        },
+    }
+    row = planning.store_plan(session, dataset, plan, parent=current, origin="edited")
+    session.commit()
+    return plan_view(row, planning.plan_versions(session, dataset_id))
