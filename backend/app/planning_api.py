@@ -355,22 +355,63 @@ def run_plan(
     the run resource was created, and the user needs to be able to read why it did not
     finish. Callers check ``status``; a failed run has no artifacts to read.
 
-    ``stream`` is how a caller watches this happen. The call is synchronous, so the run
-    id — which is also a stream id — does not reach the caller until the work is over.
-    A caller that wants to see the run unfold subscribes to
-    ``GET /api/progress/{token}`` with a token of its own first, then passes that token
-    here. Without one the run still publishes to its own id, and
-    ``GET /api/runs/{id}/stream`` replays it afterwards.
+    **The work happens in a worker, not here.** This returns as soon as the run row
+    exists and the task is queued, with a run whose status is ``queued`` — not when the
+    data is prepared. Reading a large upload, imputing it, encoding it and hashing both
+    folds is minutes of work on a big file, and doing it inside the request meant one
+    person's upload occupied the process everybody else was waiting on.
+
+    ``201`` and not ``202``: the run is a resource, it has an id, and it is readable at
+    ``GET /api/runs/{id}`` the moment this returns. What has not happened yet is the
+    work the run describes, which is what ``status`` is for.
+
+    ``stream`` is how a caller watches this happen, and it still earns its place. The
+    run id now comes back immediately, so ``GET /api/runs/{id}/stream`` would work — but
+    a worker can start before the caller has subscribed, and the first events would be
+    gone. A caller that wants to see the run from its first event subscribes to
+    ``GET /api/progress/{token}`` with a token of its own *before* calling this, and
+    passes that token here. Without one the run still publishes to its own id, and the
+    run's stream replays it afterwards.
     """
     plan_row = _get_plan(plan_id, session)
-    dataset = _get_dataset(plan_row.dataset_id, session)
-    ingested = _ingest(dataset)
+    # Still checked here, where there is someone to answer: a plan whose dataset has
+    # been deleted is a 404 now rather than a run that exists only to say so later.
+    _get_dataset(plan_row.dataset_id, session)
 
     token = (request or RunRequest()).stream
     streams = (token,) if token else ()
 
-    run = planning.execute_plan(session, plan_row, ingested.frame, ingested, streams=streams)
+    run = planning.create_run(session, plan_row)
+    run_id = run.id
+
+    # Committed before the task is published, for the reason `training_job.dispatch`
+    # gives at greater length: a flush is invisible outside this transaction, and a
+    # worker fast enough to pick the task up in the gap would look for this run and not
+    # find it.
     session.commit()
+
+    from app.tasks import QueueUnavailable, dispatch_run
+
+    try:
+        dispatch_run(run_id, streams)
+    except QueueUnavailable as exc:
+        planning.abandon_run(
+            session,
+            run,
+            "The queue could not be reached, so this run was not started. Check that "
+            "the broker is running and that MLBENCHX_BROKER_URL points at it.",
+            streams=streams,
+        )
+        session.commit()
+        # The run's own message, not the driver's: the driver's names a host and a port
+        # and this is served to the browser.
+        raise HTTPException(
+            status_code=400, detail=(run.error or {}).get("message", "")
+        ) from exc
+
+    # Eagerly — and only eagerly — the task has already run to completion inside the
+    # dispatch above, so the row on disk is further along than the one in this session.
+    session.refresh(run)
     return run_view(run)
 
 
@@ -503,31 +544,6 @@ def _get_run(run_id: str, session: Session) -> Run:
     return run
 
 
-@router.post(
-    "/api/runs/{run_id}/train",
-    status_code=201,
-    summary="Train the six candidate families on this run's data",
-)
-def train_run(run_id: str, session: Session = Depends(get_session)) -> Any:
-    """Fit all six families concurrently, score them on the held-out fold, explain the
-    winner, and store both results as artifacts of this run.
-
-    **This is synchronous.** It returns when training is done, which on a small dataset
-    is seconds and on a large one is minutes. That is a deliberate simplification for a
-    single-user local application: a status machine, a poll loop and a background task
-    are three moving parts that buy nothing when there is one user who is waiting for
-    the answer anyway. The honest cost is that a large file holds the request open, and
-    the row caps in ``services/training.py`` are what bound it.
-    """
-    run = _get_run(run_id, session)
-    try:
-        payload = results.train_run(session, run)
-    except results.ResultsError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    session.commit()
-    return payload
-
-
 # --------------------------------------------------------------------------------------
 # Training as a job
 # --------------------------------------------------------------------------------------
@@ -566,13 +582,13 @@ def start_training_job(
     """Open a training job for this run and set it going.
 
     Returns ``202`` as soon as the work is under way, with a job to watch — not when
-    the leaderboard is ready. ``POST /api/runs/{id}/train`` still does the whole thing
-    inside the request for a caller that wants exactly that; this is for one that would
-    rather see the six fits happen.
+    the leaderboard is ready. This is the only way to train: nothing fits a model inside
+    a request any more, so a large table occupies a worker rather than the process
+    everybody else is waiting on.
 
-    The answer is the same shape whichever executor runs it. A machine with no broker
-    gets threads and a job it can watch; a machine with workers gets the same job and
-    the same events from six processes.
+    ``202`` and not ``201`` because nothing has been created yet but the job itself. A
+    caller that wants the leaderboard polls the job, or reads the run's artifacts once
+    it has succeeded.
     """
     run = _get_run(run_id, session)
     try:
@@ -723,7 +739,10 @@ def read_models(run_id: str, session: Session = Depends(get_session)) -> Any:
     if payload is None:
         raise HTTPException(
             status_code=404,
-            detail="No models have been trained for this run yet. POST to /train first.",
+            detail=(
+                "No models have been trained for this run yet. Start a training job "
+                "with POST /api/runs/{run_id}/training-jobs first."
+            ),
         )
     return payload
 
@@ -741,7 +760,10 @@ def read_explanation(run_id: str, session: Session = Depends(get_session)) -> An
     if payload is None:
         raise HTTPException(
             status_code=404,
-            detail="No explanation has been produced for this run yet. POST to /train first.",
+            detail=(
+                "No explanation has been produced for this run yet. Start a training "
+                "job with POST /api/runs/{run_id}/training-jobs first."
+            ),
         )
     return payload
 

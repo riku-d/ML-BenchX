@@ -29,23 +29,24 @@ row carries ``n_train_rows_used`` and ``sampled``.
 
 On concurrency
 --------------
-Three workers, six submitted jobs, one thread of linear algebra each.
+**This module fits one family at a time and knows nothing about the others.** There is
+no pool here. :func:`train_one` is called once per family, in a separate Celery worker
+process, by :mod:`app.services.training_job`; six families in flight means six processes,
+and ranking them is :func:`assemble_report`'s job once they have all reported.
 
-Threads rather than processes, deliberately. Every estimator here spends its time inside
-compiled code that releases the GIL — scikit-learn's tree builder is ``nogil``, libsvm's
-solver is a C extension, the histogram booster is OpenMP, and the neighbour search is
-BLAS — so three threads give three cores of genuine progress without the cost of a
-``spawn`` start method re-importing scikit-learn three times and without pickling the
-matrices across a process boundary. What it gives up is crash isolation and the ability
-to kill a job that will not finish; the row caps are what stand in for the second, and
-the first is a real limitation recorded in the module's own result payload rather than
-glossed over.
+It used to be otherwise: a ``ThreadPoolExecutor`` here fitted all six, which worked
+because every estimator spends its time inside compiled code that releases the GIL.
+That was sound for one person on their own machine and wrong for a deployment — the
+threads belonged to the process answering HTTP, so one large table made the API
+unresponsive for everybody, and a restart killed every fit in flight. Processes cost a
+pickle across a boundary and buy crash isolation, a worker that can be killed, and a web
+process that stays free to answer requests.
 
-``threadpool_limits(1)`` around each fit is what makes "one thread per model" true.
-``n_jobs=1`` governs joblib only; without the threadpool limit each of the three workers
-would still open as many BLAS/OpenMP threads as there are cores, and 24 threads on 8
-logical cores is measurably slower than 3. ``threadpoolctl`` is already a scikit-learn
-dependency, so this costs nothing to add.
+``threadpool_limits(1)`` around each fit survived that change and matters more now.
+``n_jobs=1`` governs joblib only; without the threadpool limit *each* worker process
+would open as many BLAS/OpenMP threads as there are cores, so three workers on an
+8-core machine would ask for 24 threads and get something measurably slower than three.
+``threadpoolctl`` is already a scikit-learn dependency, so this costs nothing to add.
 
 **Concurrency is measured, not asserted.** Each job records when it started and
 finished on one monotonic clock, and :func:`_max_overlap` reports the largest number of
@@ -56,7 +57,6 @@ payload says 1 — there is no way for this module to claim parallelism it did n
 from __future__ import annotations
 
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -88,13 +88,12 @@ from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 from threadpoolctl import threadpool_limits
 
 from app.config import SEED, TRAINING_CONCURRENCY
+from app.services import evaluation
 from app.services.families import FAMILIES, label as family_label
 
 __all__ = [
-    "MAX_WORKERS",
     "CAPS",
     "TrainingReport",
-    "train_all",
     "train_one",
     "assemble_report",
     "estimators_for",
@@ -106,12 +105,6 @@ __all__ = [
 # --------------------------------------------------------------------------------------
 # Limits
 # --------------------------------------------------------------------------------------
-
-#: Three, on a four-core machine, so the interpreter running the web server and the
-#: browser rendering the result are not competing with the training job for the last
-#: core. Raising this on a larger machine is a one-line change; lowering it to 1 is the
-#: documented fallback when a pool misbehaves, and the payload will say so.
-MAX_WORKERS = TRAINING_CONCURRENCY
 
 #: Per-family limits. ``rows`` is a cap on the *training* fold; ``features`` is a cap on
 #: the width of the encoded matrix, above which the family is not run at all.
@@ -290,6 +283,26 @@ def _metrics(
     }
 
 
+def _primary_score(
+    model: Any, X: pd.DataFrame, y: pd.Series, classification: bool
+) -> float | None:
+    """The primary metric on any frame — used for the *training* score.
+
+    Separate from :func:`_metrics` because the training score needs one number, not the
+    full set, and because measuring a confusion matrix over the rows the model was fitted
+    on would invite someone to read it as a result.
+    """
+    try:
+        predictions = model.predict(X)
+        if classification:
+            return round(
+                float(f1_score(y, predictions, average="macro", zero_division=0)), 6
+            )
+        return round(float(r2_score(y, predictions)), 6)
+    except Exception:  # noqa: BLE001 - a missing training score is not a failed fit
+        return None
+
+
 #: Which metric the leaderboard is ordered by, and which direction is better.
 PRIMARY_METRIC = {"classification": "f1_macro", "regression": "r2"}
 
@@ -352,11 +365,32 @@ def train_one(
         )
 
     try:
+        # Cross-validate first, and on the *full* training partition rather than on the
+        # capped frame below. This is the number model selection reads, so it is measured
+        # before anything touches the held-out partition, and the row cap is applied
+        # inside each fold — to that fold's training rows only — by the callback.
+        cv = evaluation.cross_validate_family(
+            estimator,
+            X_train,
+            y_train,
+            classification=classification,
+            seed=seed,
+            subsample=lambda X, y: _subsample(X, y, cap, classification, seed),
+            clock=clock,
+        )
+
         X_fit, y_fit, sampled = _subsample(X_train, y_train, cap, classification, seed)
         # One thread of linear algebra per model. See the module docstring: `n_jobs=1`
         # alone does not constrain the BLAS/OpenMP pools underneath.
         with threadpool_limits(limits=1):
             estimator.fit(X_fit, y_fit)
+            train_score = _primary_score(estimator, X_fit, y_fit, classification)
+            # Timed on its own rather than taken from `_metrics`, which also computes a
+            # confusion matrix and an AUC. What a deployment cares about is how long a
+            # prediction takes, not how long scoring one takes.
+            inference_started = clock()
+            estimator.predict(X_test)
+            inference_ms = int(round((clock() - inference_started) * 1000))
             metrics = _metrics(estimator, X_test, y_test, classification)
     except Exception as exc:  # noqa: BLE001 - one bad pairing must not stop the job
         return Outcome(
@@ -393,6 +427,17 @@ def train_one(
             ),
             "n_features": int(n_features),
             "train_ms": int((finished - started) * 1000),
+            #: The score on the rows it was fitted on. Never ranked by — it is only here
+            #: so the gap below can be computed and shown.
+            "train_score": train_score,
+            "generalization_gap": (
+                round(train_score - cv["cv_mean"], 6)
+                if train_score is not None and cv.get("cv_mean") is not None
+                else None
+            ),
+            "inference_ms": inference_ms,
+            "inference_rows": int(len(X_test)),
+            **cv,
         },
     )
 
@@ -456,6 +501,11 @@ class TrainingReport:
     n_test_rows: int
     n_features: int
     seed: int
+    #: How the recommendation was reached: the ordering basis, the models that were
+    #: close enough to count as tied, the tolerance used, and the rule-based sentence.
+    #: Separate from ``best_family`` because the *reason* is as much of the product here
+    #: as the answer is.
+    selection: dict[str, Any] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
     #: Fitted estimators, by family. Not serialised — the caller uses this for the
     #: explanation and then drops it.
@@ -468,6 +518,7 @@ class TrainingReport:
             "task": self.task,
             "primary_metric": self.primary_metric,
             "best_family": self.best_family,
+            "selection": self.selection,
             "baseline": self.baseline,
             "concurrency": self.concurrency,
             "duration_ms": self.duration_ms,
@@ -563,96 +614,6 @@ def baseline_for(
     }
 
 
-def train_all(
-    X_train: pd.DataFrame,
-    y_train: pd.Series,
-    X_test: pd.DataFrame,
-    y_test: pd.Series,
-    task: str,
-    seed: int = SEED,
-    max_workers: int = MAX_WORKERS,
-) -> TrainingReport:
-    """Fit all six families concurrently, score them on the held-out fold, and rank them.
-
-    The frames are the ones the run already stored. Nothing is re-split, re-imputed or
-    re-encoded here: by the time this is called, every preprocessing decision has been
-    made, reviewed and logged.
-    """
-    classification = is_classification(task)
-    kind = "classification" if classification else "regression"
-    metric = PRIMARY_METRIC[kind]
-    notes: list[str] = []
-
-    n_features = X_train.shape[1]
-    started = time.time()
-
-    # Wall clock, not `perf_counter`. See `_max_overlap`: these spans have to be
-    # comparable with spans recorded in other processes, and only this clock is.
-    clock = time.time
-
-    if n_features > HARD_FEATURE_CEILING:
-        notes.append(
-            f"No model was trained: the encoded matrix is {n_features:,} columns wide, "
-            f"above the ceiling of {HARD_FEATURE_CEILING:,}. This almost always means a "
-            "high-cardinality column was one-hot encoded; change its encoding in the "
-            "plan to frequency or target encoding and run again."
-        )
-        return TrainingReport(
-            task=task,
-            models=[],
-            baseline={"status": "skipped", "reason": "No model was trained."},
-            concurrency={"workers": max_workers, "submitted": 0, "max_observed_overlap": 0},
-            primary_metric=metric,
-            best_family=None,
-            duration_ms=int((clock() - started) * 1000),
-            n_train_rows=int(len(X_train)),
-            n_test_rows=int(len(X_test)),
-            n_features=int(n_features),
-            seed=seed,
-            notes=notes,
-        )
-
-    estimators = estimators_for(classification, seed)
-    outcomes: dict[str, Outcome] = {}
-
-    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="train") as pool:
-        futures = {
-            pool.submit(
-                train_one,
-                family,
-                estimators[family],
-                X_train,
-                y_train,
-                X_test,
-                y_test,
-                classification,
-                seed,
-                clock,
-            ): family
-            for family in FAMILIES
-        }
-        for future in as_completed(futures):
-            outcome = future.result()
-            outcomes[outcome.family] = outcome
-
-    baseline = baseline_for(X_train, y_train, X_test, y_test, classification, metric, seed)
-    duration_ms = int((clock() - started) * 1000)
-
-    return assemble_report(
-        outcomes=outcomes,
-        baseline=baseline,
-        task=task,
-        seed=seed,
-        workers=max_workers,
-        duration_ms=duration_ms,
-        n_train_rows=int(len(X_train)),
-        n_test_rows=int(len(X_test)),
-        n_features=int(n_features),
-        executor="ThreadPoolExecutor",
-        notes=notes,
-    )
-
-
 def assemble_report(
     *,
     outcomes: dict[str, Outcome],
@@ -669,8 +630,8 @@ def assemble_report(
 ) -> TrainingReport:
     """Turn six outcomes and a baseline into the leaderboard, with its caveats.
 
-    Extracted from :func:`train_all` so the Celery path produces the *same* leaderboard
-    rather than a second implementation of it. Everything a reader is warned about here
+    Separated from the fitting so that ranking has one definition rather than one per
+    caller — it is pure, and it is where every caveat is derived. Everything here
     — no family beating the trivial baseline, a best ROC-AUC near a coin flip, families
     that produced no score — is derived, and a second copy of that derivation would be
     free to drift from this one while both looked right.
@@ -692,8 +653,8 @@ def assemble_report(
     # depending on which way round you do it. `fit_window_ms` is from the first fit
     # starting to the last one ending — the only span comparable with the summed fits,
     # and so the only honest denominator for a speedup. `duration_ms` is the whole job,
-    # queueing and assembly included. On the thread path they are nearly the same. Under
-    # Celery they are not: a measured job spent 150ms fitting and 3.8s in the broker, and
+    # queueing and assembly included. The two are far apart under Celery, where the gap
+    # is the queue: a measured job spent 150ms fitting and 3.8s in the broker, and
     # dividing the summed fits by *that* produced a "speedup" of 0.07, which reads as a
     # claim that parallelism made things fourteen times worse. The difference is real and
     # belongs in the report, but it is overhead, and it is reported as overhead.
@@ -709,21 +670,53 @@ def assemble_report(
 
     # Rank. Only succeeded families are ranked; the rest keep their reason and are
     # listed after, so the table shows six rows whatever happened.
+    #
+    # The ordering comes from `evaluation.rank`, which is handed cross-validated scores
+    # and no held-out score at all. `fallback_value` carries the test metric purely so
+    # that leaderboards from before cross-validation existed — and datasets too small to
+    # cross-validate — still come back ordered rather than arbitrary; `rank` uses it only
+    # when not one family produced a CV mean, and says so in its explanation when it does.
     succeeded = [
         one for one in outcomes.values() if one.payload["status"] == "succeeded"
     ]
-    succeeded.sort(key=lambda one: one.payload["metrics"][metric], reverse=True)
-    best_family = succeeded[0].family if succeeded else None
+    selection = evaluation.rank(
+        [
+            {
+                "family": one.family,
+                "label": family_label(one.family, kind),
+                "cv_mean": one.payload.get("cv_mean"),
+                "cv_std": one.payload.get("cv_std"),
+                "generalization_gap": one.payload.get("generalization_gap"),
+                "inference_ms": one.payload.get("inference_ms"),
+                "fallback_value": one.payload["metrics"][metric],
+            }
+            for one in succeeded
+        ],
+        metric=metric,
+    )
+    position = {family: index for index, family in enumerate(selection["order"])}
+    succeeded.sort(key=lambda one: position.get(one.family, len(position)))
+    best_family = selection["recommended"]
 
     models: list[dict[str, Any]] = []
-    for rank, one in enumerate(succeeded, start=1):
+    for place, one in enumerate(succeeded, start=1):
         value = one.payload["metrics"][metric]
         row = {
             "family": one.family,
             "label": family_label(one.family, kind),
-            "rank": rank,
+            "rank": place,
             **one.payload,
             "primary_metric_value": value,
+            # Diagnosed here rather than in the worker because it needs the trivial
+            # baseline, and the baseline is scored once for the job rather than once
+            # per family.
+            "diagnosis": evaluation.diagnose(
+                train_score=one.payload.get("train_score"),
+                cv_mean=one.payload.get("cv_mean"),
+                cv_std=one.payload.get("cv_std"),
+                baseline=baseline_value,
+            ),
+            "recommended": one.family == best_family,
         }
         if baseline_value is not None:
             row["beats_baseline"] = bool(value > baseline_value)
@@ -792,9 +785,28 @@ def assemble_report(
             "row carries the reason; none was recorded as a zero."
         )
 
+    # A caveat that belongs with the CV numbers wherever they are read. See
+    # `services/evaluation.py`: folds share the column transformations, because those
+    # were fitted by the preprocessing stage on the whole training partition.
+    if any(row.get("cv_feasible") for row in models):
+        notes.append(
+            "Cross-validated scores were measured inside the training rows only, so the "
+            "held-out test scores took no part in choosing a model. The column "
+            "transformations were fitted once on all the training rows rather than "
+            "separately inside each fold, so for plans that scale or impute from column "
+            "statistics the cross-validated scores are a little optimistic."
+        )
+    elif models and all(not row.get("cv_feasible", False) for row in models):
+        notes.append(
+            "No model could be cross-validated on this dataset, so the ordering below "
+            "comes from the held-out rows and chose the winner using the same rows it is "
+            "scored on. Read the top score as optimistic, and the ranking as indicative."
+        )
+
     return TrainingReport(
         task=task,
         models=models,
+        selection=selection,
         baseline=baseline,
         concurrency={
             "workers": workers,

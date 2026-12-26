@@ -14,37 +14,54 @@ from the first, and the drift would be invisible — the log would look right an
 animation would look right, and only someone comparing them line by line would find it.
 ``tests/test_progress_stream.py`` is that someone.
 
-Buffers, not a queue
---------------------
+A log, not a queue
+------------------
 Each stream keeps its last :data:`~app.config.PROGRESS_BUFFER` events, so a client that
 connects late — which is the normal case, since a run can finish before a browser has
 opened its connection — is handed the whole story rather than whatever happened after it
 arrived. It is also what makes ``Last-Event-ID`` resumption work after a dropped
 connection.
 
-Threads
--------
-Events are emitted from the thread FastAPI runs the synchronous execute endpoint in, and
-read from the event loop serving the stream. The lock below is what makes that safe. The
-reader polls rather than waiting on a condition: a poll is a hundred milliseconds of
-latency on a progress bar and about ten lines of code, where handing an event across
-threads into a running event loop is neither.
+Across processes
+----------------
+This was a ring buffer in memory, guarded by a lock, and that was the right shape while
+a run happened inside the request that asked for it: one process produced the events and
+the same process served them. Runs are queued to Celery workers now. A worker has its
+own memory, so the buffer was written in one process and read in another — which is to
+say never read, and silently: the stage strip simply stopped moving while the run itself
+worked perfectly.
 
-Memory
-------
-Streams are capped in number as well as in length, and the oldest is dropped when the cap
-is reached. Without that, a long-lived server would accumulate one buffer per run it had
-ever executed — a slow leak that nothing would notice until it mattered.
+So the store is :class:`~app.db.ProgressEvent`, a table, which is what the training
+events table already does for the same reason. The functions below kept their exact
+signatures through that change, because every caller was already asking the right
+questions — "everything after this sequence number", "is this finished" — and only the
+answers had to come from somewhere else.
+
+The reader still polls rather than waiting on a condition: a poll is a hundred
+milliseconds of latency on a progress bar and about ten lines of code.
+
+Bounded
+-------
+Two ways, both swept on a throttle rather than on every event, because a sweep is a
+query and the write path runs once per column. Each stream keeps its last
+``PROGRESS_BUFFER`` events; events older than ``PROGRESS_TTL_SECONDS`` go entirely, as
+do the oldest streams past ``PROGRESS_MAX_STREAMS``. Nothing here is the record of a run
+— the §5 log artifact is, and the run writes it — so none of it is worth keeping once
+the run is over and read.
 """
 
 from __future__ import annotations
 
 import threading
 import time
-from collections import OrderedDict, deque
+import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Sequence
 
-from app.config import PROGRESS_BUFFER, PROGRESS_MAX_STREAMS
+from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
+
+from app.config import PROGRESS_BUFFER, PROGRESS_MAX_STREAMS, PROGRESS_TTL_SECONDS
 
 __all__ = [
     "PREPROCESS_PHASES",
@@ -93,35 +110,62 @@ _ACTION_PHASE: tuple[tuple[str, str], ...] = (
 )
 
 
-class _Stream:
-    """One subscriber-visible sequence of events."""
+#: How many times a writer retries a sequence number another writer took first. One
+#: stream normally has one writer, so this is a guard rather than a hot path — but a run
+#: publishes to its own id *and* to a client's token, and nothing stops two clients
+#: naming the same token.
+_SEQ_ATTEMPTS = 5
 
-    __slots__ = ("events", "next_seq", "done")
+#: Seconds between sweeps. The write path runs once per column, and a sweep is three
+#: queries; doing it on every event would cost more than the events do.
+_SWEEP_EVERY = 60.0
 
-    def __init__(self) -> None:
-        self.events: deque[dict[str, Any]] = deque(maxlen=PROGRESS_BUFFER)
-        self.next_seq = 0
-        self.done = False
+#: Trim a stream back to ``PROGRESS_BUFFER`` every this many events, rather than on
+#: every one. The bound a reader is promised is "a stream does not grow without end",
+#: and holding to it exactly would mean a DELETE per column for no benefit — the extra
+#: rows between trims are tens, not thousands.
+_TRIM_EVERY = 50
+
+_sweep_lock = threading.Lock()
+_swept_at = 0.0
 
 
-_lock = threading.Lock()
-_streams: "OrderedDict[str, _Stream]" = OrderedDict()
+def _rows():
+    """The model and a session factory, imported late.
 
-
-def _stream(stream_id: str) -> _Stream:
-    """The buffer for ``stream_id``, creating it and evicting the oldest if needed.
-
-    Called with the lock held.
+    ``app.db`` imports configuration that imports this module's siblings, and importing
+    it at module scope makes a cycle. It is also what keeps this module importable by
+    anything that only wants :func:`from_log_record`.
     """
-    existing = _streams.get(stream_id)
-    if existing is not None:
-        _streams.move_to_end(stream_id)
-        return existing
-    created = _Stream()
-    _streams[stream_id] = created
-    while len(_streams) > PROGRESS_MAX_STREAMS:
-        _streams.popitem(last=False)
-    return created
+    from app.db import ProgressEvent, SessionLocal
+
+    return ProgressEvent, SessionLocal
+
+
+def _sweep(session, ProgressEvent) -> None:
+    """Drop what nobody can still want, at most once every ``_SWEEP_EVERY`` seconds."""
+    global _swept_at
+    now = time.time()
+    with _sweep_lock:
+        if now - _swept_at < _SWEEP_EVERY:
+            return
+        _swept_at = now
+
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=PROGRESS_TTL_SECONDS)
+    session.execute(delete(ProgressEvent).where(ProgressEvent.created_at < cutoff))
+
+    # The oldest streams past the cap, by their most recent event — so the stream being
+    # written to right now is always among the ones kept.
+    ranked = (
+        select(ProgressEvent.stream_id)
+        .group_by(ProgressEvent.stream_id)
+        .order_by(func.max(ProgressEvent.created_at).desc())
+        .offset(PROGRESS_MAX_STREAMS)
+    )
+    stale = list(session.scalars(ranked))
+    if stale:
+        session.execute(delete(ProgressEvent).where(ProgressEvent.stream_id.in_(stale)))
+    session.commit()
 
 
 def phase_of(stage: str, action: str) -> str:
@@ -175,18 +219,49 @@ def emit(stream_ids: Sequence[str], event: dict[str, Any]) -> None:
     two clients watching the same run through different ids must each see a contiguous
     run of numbers.
     """
-    if not stream_ids:
+    wanted = [one for one in dict.fromkeys(stream_ids) if one]
+    if not wanted:
         return
     terminal = event.get("phase") == "run" and event.get("state") in {"finished", "failed"}
-    with _lock:
-        for stream_id in stream_ids:
-            if not stream_id:
-                continue
-            stream = _stream(stream_id)
-            stream.next_seq += 1
-            stream.events.append({**event, "seq": stream.next_seq})
-            if terminal:
-                stream.done = True
+
+    ProgressEvent, SessionLocal = _rows()
+    session = SessionLocal()
+    try:
+        for stream_id in wanted:
+            for _ in range(_SEQ_ATTEMPTS):
+                highest = session.scalar(
+                    select(func.max(ProgressEvent.seq)).where(
+                        ProgressEvent.stream_id == stream_id
+                    )
+                )
+                seq = int(highest or 0) + 1
+                session.add(
+                    ProgressEvent(
+                        id=uuid.uuid4().hex,
+                        stream_id=stream_id,
+                        seq=seq,
+                        terminal=terminal,
+                        event={**event, "seq": seq},
+                    )
+                )
+                try:
+                    session.commit()
+                except IntegrityError:
+                    # Someone else took this number. Read it again and go round.
+                    session.rollback()
+                    continue
+                if seq > PROGRESS_BUFFER and seq % _TRIM_EVERY == 0:
+                    session.execute(
+                        delete(ProgressEvent).where(
+                            ProgressEvent.stream_id == stream_id,
+                            ProgressEvent.seq <= seq - PROGRESS_BUFFER,
+                        )
+                    )
+                    session.commit()
+                break
+        _sweep(session, ProgressEvent)
+    finally:
+        session.close()
 
 
 def publish_log_record(
@@ -207,28 +282,53 @@ def since(stream_id: str, after_seq: int = 0) -> list[dict[str, Any]]:
     before the work that will fill it has started, which is the only way to watch a
     synchronous run from its beginning.
     """
-    with _lock:
-        stream = _streams.get(stream_id)
-        if stream is None:
-            return []
-        _streams.move_to_end(stream_id)
-        return [event for event in stream.events if event["seq"] > after_seq]
+    ProgressEvent, SessionLocal = _rows()
+    session = SessionLocal()
+    try:
+        rows = session.scalars(
+            select(ProgressEvent)
+            .where(ProgressEvent.stream_id == stream_id, ProgressEvent.seq > after_seq)
+            .order_by(ProgressEvent.seq)
+        )
+        return [row.event for row in rows]
+    finally:
+        session.close()
 
 
 def is_done(stream_id: str) -> bool:
     """Whether this stream has seen its terminal event."""
-    with _lock:
-        stream = _streams.get(stream_id)
-        return bool(stream and stream.done)
+    ProgressEvent, SessionLocal = _rows()
+    session = SessionLocal()
+    try:
+        found = session.scalar(
+            select(ProgressEvent.id)
+            .where(ProgressEvent.stream_id == stream_id, ProgressEvent.terminal.is_(True))
+            .limit(1)
+        )
+        return found is not None
+    finally:
+        session.close()
 
 
 def known_streams() -> Iterable[str]:
     """Every stream currently buffered. For tests and the health counters."""
-    with _lock:
-        return list(_streams)
+    ProgressEvent, SessionLocal = _rows()
+    session = SessionLocal()
+    try:
+        return list(session.scalars(select(ProgressEvent.stream_id).distinct()))
+    finally:
+        session.close()
 
 
 def reset() -> None:
     """Forget everything. For tests, which must not see each other's events."""
-    with _lock:
-        _streams.clear()
+    global _swept_at
+    ProgressEvent, SessionLocal = _rows()
+    session = SessionLocal()
+    try:
+        session.execute(delete(ProgressEvent))
+        session.commit()
+    finally:
+        session.close()
+    with _sweep_lock:
+        _swept_at = 0.0

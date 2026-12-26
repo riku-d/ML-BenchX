@@ -115,12 +115,25 @@ def test_upload_records_the_fingerprint(client: TestClient) -> None:
 
 @pytest.fixture(scope="module")
 def first_experiment(client: TestClient) -> dict:
-    """One dataset trained the slow way, filling the cache for everything below."""
+    """One dataset trained for real, filling the cache for everything below.
+
+    ``force`` because this fixture's whole job is to put a *fresh* leaderboard in the
+    cache: every test in this file uploads the same bytes under a different name, so
+    whichever of them ran first may already have filled it, and a fixture that quietly
+    served someone else's stored answer would make `test_training_fills_the_cache` pass
+    without anything ever being trained.
+    """
     dataset_id = _upload(client, "first_upload.csv")
     run_id = _run(client, dataset_id)
-    trained = client.post(f"/api/runs/{run_id}/train")
-    assert trained.status_code in (200, 201), trained.text
-    return {"dataset_id": dataset_id, "run_id": run_id, "board": trained.json()}
+
+    started = client.post(f"/api/runs/{run_id}/training-jobs", json={"force": True})
+    assert started.status_code == 202, started.text
+    finished = _await_job(client, started.json()["id"])
+    assert finished["status"] == "succeeded", finished
+
+    board = client.get(f"/api/runs/{run_id}/models")
+    assert board.status_code == 200, board.text
+    return {"dataset_id": dataset_id, "run_id": run_id, "board": board.json()}
 
 
 def test_training_fills_the_cache(client: TestClient, first_experiment: dict) -> None:

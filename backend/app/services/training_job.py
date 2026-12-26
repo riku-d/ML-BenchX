@@ -417,6 +417,23 @@ def dispatch(
         if cached is not None:
             return serve_from_cache(session, run, cached)
 
+    # The whole-matrix ceiling, checked here rather than inside a worker. Every family
+    # would refuse a matrix this wide for the same reason, so queueing six fits to
+    # collect six identical refusals wastes six workers to tell the user something this
+    # request already knows. It is read from the run's own schema — no parquet is opened
+    # in the web process to answer it.
+    #
+    # It sits after the cache because a stored leaderboard is not work: if this table
+    # somehow has one, serving it is still the right answer.
+    n_features = int((run.feature_schema or {}).get("n_features") or 0)
+    if n_features > training.HARD_FEATURE_CEILING:
+        raise jobs.JobError(
+            f"No model was trained: the encoded matrix is {n_features:,} columns wide, "
+            f"above the ceiling of {training.HARD_FEATURE_CEILING:,}. This almost always "
+            "means a high-cardinality column was one-hot encoded; change its encoding in "
+            "the plan to frequency or target encoding and run again."
+        )
+
     job = jobs.create_job(session, run, chosen)
     job_id, run_id = job.id, run.id
 

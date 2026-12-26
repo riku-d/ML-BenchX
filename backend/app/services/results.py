@@ -44,7 +44,6 @@ from app.storage import get_storage
 
 __all__ = [
     "ResultsError",
-    "train_run",
     "stored_results",
     "read_fold",
     "split_target",
@@ -80,34 +79,6 @@ def split_target(frame: pd.DataFrame, target: str, fold: str) -> tuple[pd.DataFr
             "be possible — re-run the plan."
         )
     return frame.drop(columns=[target]), frame[target]
-
-
-def train_run(
-    session: Session, run: Run, max_workers: int = training.MAX_WORKERS
-) -> dict[str, Any]:
-    """Train the six families on this run's data, explain the winner, and store both.
-
-    Returns the leaderboard payload. The fitted estimators are used for the explanation
-    and then dropped: persisting six models would multiply this run's storage by an
-    order of magnitude for an artifact nothing in the MVP reads back.
-    """
-    if run.status != "succeeded":
-        raise ResultsError(
-            f"This run's status is {run.status!r}. Only a run that finished has data to "
-            "train on." + (f" It failed: {(run.error or {}).get('message', '')}" if run.error else "")
-        )
-
-    train_frame = read_fold(run, "train")
-    test_frame = read_fold(run, "test")
-    X_train, y_train = split_target(train_frame, run.target, "training")
-    X_test, y_test = split_target(test_frame, run.target, "held-out")
-
-    report = training.train_all(
-        X_train, y_train, X_test, y_test, run.task, seed=run.seed or SEED,
-        max_workers=max_workers,
-    )
-
-    return persist_results(session, run, report, X_train, X_test, y_test)
 
 
 def persist_results(

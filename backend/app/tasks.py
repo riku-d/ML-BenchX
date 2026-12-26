@@ -1,8 +1,9 @@
 """The Celery tasks, and the chord that arranges them.
 
 Thin on purpose. Each task below is a few lines around a function in
-:mod:`app.services.training_job`, which is the same function the thread path calls, so
-"what a training job does" has one definition and "where it runs" has two.
+:mod:`app.services.training_job`, so what a training job *does* is defined there, in
+plain Python that can be read and tested without a broker, and this module only says
+where it runs.
 
 The shape is §B2's: a group of six fits, and a callback that runs once they have all
 reported. A chord rather than a chain because the six do not depend on each other, and
@@ -12,16 +13,37 @@ is better at noticing they are all done than a poll loop would be.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from celery import chord
 from kombu.exceptions import KombuError
 
 from app.celery_app import celery
-from app.services import training
+from app.services import planning, training
 from app.services.training_job import finish_job, fit_part
 
-__all__ = ["fit_family_task", "finish_job_task", "QueueUnavailable", "dispatch_chord"]
+__all__ = [
+    "run_plan_task",
+    "fit_family_task",
+    "finish_job_task",
+    "QueueUnavailable",
+    "dispatch_run",
+    "dispatch_chord",
+]
+
+
+@celery.task(name="mlbenchx.run_plan", bind=True, ignore_result=True)
+def run_plan_task(self, run_id: str, streams: list[str]) -> str:
+    """Carry out one queued preprocessing run in this worker.
+
+    ``ignore_result`` because nothing ever asks Celery how this went: the run row is
+    the record, the progress stream is the narration, and both are written by the task
+    itself. Storing a return value nobody reads would put a second, slower copy of the
+    answer in the result backend and make this task need a result store it otherwise
+    has no use for.
+    """
+    return planning.execute_run(run_id, streams)
 
 
 @celery.task(name="mlbenchx.fit_family", bind=True, ignore_result=False)
@@ -58,6 +80,22 @@ class QueueUnavailable(RuntimeError):
     the Celery result store backend". Catching ``RuntimeError`` at the call site would
     swallow real bugs; translating here does not.
     """
+
+
+def dispatch_run(run_id: str, streams: Sequence[str] = ()) -> str:
+    """Put one preprocessing run on the queue, and return the task's id.
+
+    Raises :class:`QueueUnavailable` if the broker cannot be reached. Unlike the chord,
+    a single task touches nothing but the broker on its way out, so the failure arrives
+    as Kombu's rather than as the result store's bare ``RuntimeError`` — both are caught
+    anyway, because the point of this boundary is that the caller does not have to know
+    which of them it was.
+    """
+    try:
+        result = run_plan_task.delay(run_id, list(streams))
+    except (KombuError, OSError, RuntimeError) as exc:
+        raise QueueUnavailable(str(exc) or type(exc).__name__) from exc
+    return str(result.id)
 
 
 def dispatch_chord(job_id: str, run_id: str) -> str:

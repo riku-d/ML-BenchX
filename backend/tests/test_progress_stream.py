@@ -284,7 +284,15 @@ def test_a_token_nothing_ever_runs_closes_itself(client, monkeypatch) -> None:
 
 
 def test_a_stream_keeps_only_its_last_events(monkeypatch) -> None:
+    """Trimming is periodic, so this asks for it on every event to see the bound.
+
+    ``_TRIM_EVERY`` is a throttle on a DELETE, not part of the promise. The promise is
+    that a stream is cut back to its last ``PROGRESS_BUFFER`` events and that the
+    numbering is not restarted when it is — a client resuming from ``seq`` 7 must not be
+    handed a fresh event numbered 1.
+    """
     monkeypatch.setattr(progress, "PROGRESS_BUFFER", 3)
+    monkeypatch.setattr(progress, "_TRIM_EVERY", 1)
     for index in range(10):
         progress.emit(["s"], {"phase": "keep", "fact": str(index)})
     kept = progress.since("s")
@@ -292,15 +300,29 @@ def test_a_stream_keeps_only_its_last_events(monkeypatch) -> None:
     assert [e["seq"] for e in kept] == [8, 9, 10], "numbering must survive eviction"
 
 
-def test_the_oldest_stream_is_forgotten_first(monkeypatch) -> None:
+def test_the_least_recently_written_stream_is_forgotten_first(monkeypatch) -> None:
+    """Past the cap, the stream whose newest event is oldest goes.
+
+    This changed when progress moved from a dict to a table, and the change is real
+    rather than incidental: the buffer evicted by least-recently-*used*, where a read
+    counted as a use. A read is a SELECT now, and giving it the power to postpone an
+    eviction would mean writing a row every time somebody looked at one. So the order is
+    by last write.
+
+    What that gives up: a client still reading a stream nothing is writing to can have
+    it swept out from under it. It takes ``PROGRESS_MAX_STREAMS`` newer streams to do
+    that — 64 by default, where one run uses two — and the reader gets an empty stream
+    rather than a wrong one.
+    """
     monkeypatch.setattr(progress, "PROGRESS_MAX_STREAMS", 3)
+    monkeypatch.setattr(progress, "_SWEEP_EVERY", 0.0)
     for name in ("a", "b", "c"):
         progress.emit([name], {"phase": "keep", "fact": name})
-    progress.since("a")  # touching it makes it the most recently used
+    progress.since("a")  # a read no longer protects anything
     progress.emit(["d"], {"phase": "keep", "fact": "d"})
 
-    assert set(progress.known_streams()) == {"a", "c", "d"}
-    assert progress.since("b") == []
+    assert set(progress.known_streams()) == {"b", "c", "d"}
+    assert progress.since("a") == []
 
 
 def test_one_event_can_be_watched_through_two_names() -> None:

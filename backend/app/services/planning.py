@@ -57,7 +57,11 @@ __all__ = [
     "current_plan",
     "plan_object",
     "apply_overrides",
-    "execute_plan",
+    "create_run",
+    "abandon_run",
+    "read_dataset_frame",
+    "carry_out",
+    "execute_run",
     "artifact_key",
     "delete_run_artifacts",
 ]
@@ -488,35 +492,26 @@ def _dump_pipeline(result: RunResult) -> bytes:
     return buffer.getvalue()
 
 
-def execute_plan(
-    session: Session,
-    plan_row: Plan,
-    frame: pd.DataFrame,
-    ingested: IngestResult | None = None,
-    streams: Sequence[str] = (),
-) -> Run:
-    """Execute one stored plan version and record the run and its artifacts.
+def create_run(session: Session, plan_row: Plan) -> Run:
+    """Open a run row for this plan version, before any work is handed to a worker.
 
-    The run row is created ``running`` before execution starts, so a crash leaves a row
-    that plainly says it never finished rather than no evidence at all. It becomes
-    ``succeeded`` only after every artifact is stored.
+    The row exists, with an id, before anything is queued. That id is the whole reason
+    this is a separate step: it is also the run's progress stream id, so the caller gets
+    back something it can watch rather than a promise it has to wait on. It is written
+    and committed by the request; the work is done elsewhere.
 
-    Args:
-        streams: progress stream ids to publish to besides the run's own id. This
-            function is synchronous and the run id does not exist for the client until
-            it returns, so a caller that wants to watch from the first event subscribes
-            to a token of its own and passes it here.
+    ``queued`` and not ``running``, because at this point nothing is running — the task
+    is in a broker and may sit there behind other people's work. A row that said
+    ``running`` while it waited would be the kind of small lie this application is built
+    not to tell; the worker sets ``running`` when it actually starts.
     """
     plan = plan_object(plan_row)
-    run_id = uuid.uuid4().hex
-    watching: tuple[str, ...] = tuple(dict.fromkeys([run_id, *streams]))
-
     run = Run(
-        id=run_id,
+        id=uuid.uuid4().hex,
         dataset_id=plan_row.dataset_id,
         plan_id=plan_row.id,
         plan_version=plan_row.version,
-        status="running",
+        status="queued",
         target=plan.target,
         task=plan.task,
         seed=plan.options.seed,
@@ -524,6 +519,101 @@ def execute_plan(
     )
     session.add(run)
     session.flush()
+    return run
+
+
+def read_dataset_frame(dataset: Dataset) -> IngestResult:
+    """Re-read a dataset's stored bytes into a frame.
+
+    Ingestion is deterministic, so this is a cache-free read rather than a copy kept
+    somewhere. It happens in the worker now: reading and parsing a large upload is
+    itself minutes of work on a big file, and doing it in the process answering HTTP
+    was half of what made a run block the server.
+    """
+    from app.services.ingest import read_upload
+
+    return read_upload(get_storage().get(dataset.storage_key), dataset.filename)
+
+
+def _record_failure(
+    session: Session, run: Run, watching: Sequence[str], exc: BaseException
+) -> Run:
+    """Mark a run failed, say why on its stream, and leave the row readable.
+
+    Shared by both things that can go wrong inside a worker — the file not being
+    readable, and the plan not being executable — so a run that failed looks the same
+    to the interface whichever it was.
+    """
+    run.status = "failed"
+    run.completed_at = datetime.now(timezone.utc)
+    run.error = {
+        "type": type(exc).__name__,
+        # The message only. A traceback names filesystem paths and library
+        # internals, and this field is served to the browser.
+        "message": str(exc)[:2000],
+    }
+    session.commit()
+    progress.emit(
+        watching,
+        {
+            "at": time.time(),
+            "scope": "preprocess",
+            "phase": "run",
+            "subject": run.id,
+            "state": "failed",
+            "fact": f"The run stopped: {str(exc)[:400]}",
+            "evidence": {"run_id": run.id, "type": type(exc).__name__},
+            "progress": None,
+        },
+    )
+    return run
+
+
+def abandon_run(
+    session: Session, run: Run, reason: str, streams: Sequence[str] = ()
+) -> Run:
+    """Close a run that was never handed to a worker, with a reason on its row.
+
+    The queue being unreachable is the case this exists for. The row has already been
+    created and committed by then — the client may well be holding its id — so leaving
+    it ``queued`` for ever would be the worst of the options: a run that looks like it
+    is about to start and never will.
+    """
+    watching: tuple[str, ...] = tuple(dict.fromkeys([run.id, *streams]))
+    return _record_failure(session, run, watching, PlanningError(reason))
+
+
+def carry_out(
+    session: Session,
+    run: Run,
+    plan_row: Plan,
+    frame: pd.DataFrame,
+    ingested: IngestResult | None = None,
+    streams: Sequence[str] = (),
+) -> Run:
+    """Execute one already-created run and record its artifacts.
+
+    Everything here happens in a worker process. The run row is set ``running`` as this
+    begins and becomes ``succeeded`` only after every artifact is stored, so a worker
+    that dies mid-run leaves a row that plainly says it never finished rather than no
+    evidence at all.
+
+    Args:
+        streams: progress stream ids to publish to besides the run's own id, for a
+            caller that subscribed to a token of its own before the run was queued.
+    """
+    plan = plan_object(plan_row)
+    run_id = run.id
+    watching: tuple[str, ...] = tuple(dict.fromkeys([run_id, *streams]))
+
+    # Committed, not flushed, and that distinction is load-bearing. Progress events are
+    # rows now, written by this same process on its own connection — and an open write
+    # transaction here would lock the database against every one of them for the length
+    # of the run. SQLite would time out and the narration would be lost; PostgreSQL
+    # would merely hold a row lock nobody needs. Each step commits what it knows and
+    # lets go.
+    run.status = "running"
+    session.commit()
 
     # Announced before anything happens, and carrying what the interface needs to lay
     # out the work it is about to watch: how many columns there are to account for, and
@@ -556,29 +646,7 @@ def execute_plan(
         result = execute(frame, plan, run_id=run_id, streams=streams)
         artifacts = _write_artifacts(run_id, result, ingested, streams=watching)
     except Exception as exc:
-        run.status = "failed"
-        run.completed_at = datetime.now(timezone.utc)
-        run.error = {
-            "type": type(exc).__name__,
-            # The message only. A traceback names filesystem paths and library
-            # internals, and this field is served to the browser.
-            "message": str(exc)[:2000],
-        }
-        session.flush()
-        progress.emit(
-            watching,
-            {
-                "at": time.time(),
-                "scope": "preprocess",
-                "phase": "run",
-                "subject": run_id,
-                "state": "failed",
-                "fact": f"The run stopped: {str(exc)[:400]}",
-                "evidence": {"run_id": run_id, "type": type(exc).__name__},
-                "progress": None,
-            },
-        )
-        return run
+        return _record_failure(session, run, watching, exc)
 
     run.status = "succeeded"
     run.completed_at = datetime.now(timezone.utc)
@@ -635,7 +703,7 @@ def execute_plan(
     run.warnings = result.warnings
     run.checks = result.checks
     run.artifacts = artifacts
-    session.flush()
+    session.commit()
     progress.emit(
         watching,
         {
@@ -661,6 +729,56 @@ def execute_plan(
         },
     )
     return run
+
+
+def execute_run(run_id: str, streams: Sequence[str] = ()) -> str:
+    """Carry out one queued run, in whatever process picked it up, and say how it ended.
+
+    The worker entry point. It opens its own session because it does not share one with
+    the request that queued the run — that request is long over — and it commits,
+    because nothing else is going to.
+
+    Everything that can fail is turned into a failed *run* rather than a raised
+    exception: a file that has gone missing from storage, an upload that no longer
+    parses, a plan that cannot be executed. A worker has nobody to raise at, and a run
+    row carrying the reason is what the interface reads and what the user came back to
+    look at. The one exception is a run, plan or dataset that is not there at all, which
+    is not a failed run but a lost one, and is raised so the task is recorded as failed
+    rather than quietly succeeding at nothing.
+    """
+    from app.db import SessionLocal
+
+    session = SessionLocal()
+    try:
+        run = session.get(Run, run_id)
+        if run is None:
+            raise PlanningError(f"There is no run {run_id!r} to carry out.")
+        plan_row = session.get(Plan, run.plan_id)
+        if plan_row is None:
+            raise PlanningError(f"Run {run_id!r} refers to a plan that is gone.")
+        dataset = session.get(Dataset, run.dataset_id)
+        if dataset is None:
+            raise PlanningError(f"Run {run_id!r} refers to a dataset that is gone.")
+
+        watching: tuple[str, ...] = tuple(dict.fromkeys([run_id, *streams]))
+
+        # Reading the file is inside the failure handling, not before it. It used to sit
+        # in the request, where a missing or unparseable upload could be answered with a
+        # 410 or a 400 before a run existed at all. Queued, there is no request left to
+        # answer: the run is already a row the user can open, so the reason belongs on
+        # that row.
+        try:
+            ingested = read_dataset_frame(dataset)
+        except Exception as exc:
+            _record_failure(session, run, watching, exc)
+            session.commit()
+            return "failed"
+
+        carry_out(session, run, plan_row, ingested.frame, ingested, streams=streams)
+        session.commit()
+        return run.status
+    finally:
+        session.close()
 
 
 def delete_run_artifacts(run: Run) -> list[str]:

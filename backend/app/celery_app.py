@@ -81,6 +81,15 @@ celery.conf.update(
     worker_prefetch_multiplier=1,
     task_acks_late=True,
     worker_concurrency=TRAINING_CONCURRENCY,
+    # One queue, carrying two kinds of work: the six model fits, and — since runs moved
+    # off the web process — the preprocessing runs themselves. The name is older than
+    # the second of those and is kept because it is what a deployment's worker command
+    # names; what it routes is every task this application has.
+    #
+    # The honest limitation: they compete. A worker busy with six fits is not preparing
+    # anybody's data, so a long training job delays a run that would have taken a
+    # second. Two queues and two worker pools is the fix, and it is a configuration
+    # change rather than a code one — `-Q` already takes a list.
     task_routes={"mlbenchx.*": {"queue": "training"}},
     task_default_queue="training",
     # Bounded, and short. Celery's default publish policy retries three times with a

@@ -120,10 +120,18 @@ __all__ = [
     "MAX_RUNS_IN_MEMORY",
     "PROGRESS_BUFFER",
     "PROGRESS_MAX_STREAMS",
+    "PROGRESS_TTL_SECONDS",
     "PROGRESS_STREAM_TIMEOUT_SECONDS",
     "PROGRESS_POLL_SECONDS",
     "PROGRESS_HEARTBEAT_SECONDS",
     "TRAINING_CONCURRENCY",
+    "CV_FOLDS",
+    "CV_MIN_FOLDS",
+    "CV_TIE_TOLERANCE",
+    "OVERFIT_GAP",
+    "UNSTABLE_CV_STD",
+    "UNDERFIT_BASELINE_MARGIN",
+    "UNDERFIT_ABSOLUTE_FLOOR",
     "BROKER_URL",
     "RESULT_BACKEND",
     "CELERY_TASK_TIME_LIMIT",
@@ -513,9 +521,20 @@ MAX_RUNS_IN_MEMORY = _int("MAX_RUNS_IN_MEMORY", 20)
 #: since a synchronous run can finish before a browser has opened its connection.
 PROGRESS_BUFFER = _int("PROGRESS_BUFFER", 500)
 
-#: Streams kept at once, oldest evicted. Bounds the memory a long-lived server spends
+#: Streams kept at once, oldest evicted. Bounds what a long-lived server spends
 #: remembering runs nobody is watching any more; 64 is more than any one person has open.
+#:
+#: It means something slightly different now that progress is a table rather than a
+#: dict: it is still a cap on streams, but enforcing it costs a query, so it is checked
+#: on the same throttle as the age sweep rather than on every event.
 PROGRESS_MAX_STREAMS = _int("PROGRESS_MAX_STREAMS", 64)
+
+#: How long a progress event is kept at all. Progress is a narration of work in flight,
+#: not a record of it — the §5 log artifact is the record, written by the run itself and
+#: kept as long as the run is. A day is far longer than anybody watches a progress bar
+#: and short enough that this table cannot grow without bound on a server that is never
+#: restarted.
+PROGRESS_TTL_SECONDS = _int("PROGRESS_TTL_SECONDS", 24 * 60 * 60)
 
 #: How long a stream connection waits for its terminal event before closing itself.
 #: A client may subscribe to a stream whose work never starts — a mistyped token, or a
@@ -547,6 +566,50 @@ PROGRESS_HEARTBEAT_SECONDS = _int("PROGRESS_HEARTBEAT_SECONDS", 15)
 #: UI reads the measured overlap, not this number, so a change here cannot make the
 #: interface claim a parallelism that did not happen.
 TRAINING_CONCURRENCY = _int("TRAINING_CONCURRENCY", 3)
+
+# --------------------------------------------------------------------------------------
+# Cross-validation and the fitting diagnosis
+# --------------------------------------------------------------------------------------
+#
+# Everything below is a *heuristic threshold*, and the wording the UI uses around these
+# numbers is deliberately hedged for that reason. A generalization gap of 0.16 does not
+# prove overfitting; it is the point past which overfitting is the likeliest reading of
+# the evidence, chosen because it is roughly twice the fold-to-fold noise seen on the
+# datasets this was built against. They are exposed as settings because the right value
+# depends on how much data there is: on 200 rows a 0.15 gap is unremarkable, on 200,000
+# it is alarming. Nothing here is fitted, tuned, or derived — change them knowingly.
+
+#: Folds for the stratified cross-validation, run on the training partition only.
+#: Five is the usual compromise: enough folds that the mean is not dominated by one
+#: unlucky split, few enough that six families x five fits stays inside a sensible wall
+#: clock. Reduced automatically when the rarest class has fewer members than this.
+CV_FOLDS = _int("CV_FOLDS", 5)
+
+#: Below this many folds cross-validation is not attempted at all, and the model's
+#: diagnosis becomes "insufficient evidence". Two is the floor: a one-fold "CV" is just
+#: a second train/test split, and reporting a standard deviation over one number would
+#: be a lie with a decimal point on it.
+CV_MIN_FOLDS = _int("CV_MIN_FOLDS", 2)
+
+#: Two models whose CV means differ by less than this are treated as tied, and the
+#: ordering between them is decided by the documented tie-break rules rather than by the
+#: third decimal place of a mean that has a standard deviation ten times that size.
+CV_TIE_TOLERANCE = _float("CV_TIE_TOLERANCE", 0.01)
+
+#: Train score minus CV mean, above which overfitting is the likeliest reading.
+OVERFIT_GAP = _float("OVERFIT_GAP", 0.15)
+
+#: Standard deviation across folds, above which the model is called unstable: its score
+#: depends more on which rows it saw than on what it learned.
+UNSTABLE_CV_STD = _float("UNSTABLE_CV_STD", 0.10)
+
+#: How far above the trivial baseline a CV mean must sit before the model is credited
+#: with having learned anything at all.
+UNDERFIT_BASELINE_MARGIN = _float("UNDERFIT_BASELINE_MARGIN", 0.02)
+
+#: A floor used only when there is no baseline to compare against. A macro F1 below
+#: this is weak on any dataset, whatever it is being compared with.
+UNDERFIT_ABSOLUTE_FLOOR = _float("UNDERFIT_ABSOLUTE_FLOOR", 0.35)
 
 #: Where Celery puts the work. Training only happens on the workers, so this is now a
 #: hard dependency rather than an option: with no broker reachable there is no training,

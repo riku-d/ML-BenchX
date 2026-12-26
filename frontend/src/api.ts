@@ -574,12 +574,83 @@ export type ModelRow = {
   train_ms?: number;
   beats_baseline?: boolean;
   margin_over_baseline?: number;
+
+  // ---------------------------------------------------------------------------------
+  // Cross-validation. Every field below is optional, and that is load-bearing rather
+  // than lazy: leaderboards stored before cross-validation existed are replayed from the
+  // database by the reuse path, and they have none of these keys. The UI reads each one
+  // defensively for that reason — a historical run must render as a leaderboard with
+  // less detail, never as a broken one.
+  // ---------------------------------------------------------------------------------
+
+  /** Mean of the primary metric across folds, measured inside the training rows only.
+   *  This, not `primary_metric_value`, is what the ranking is built from. */
+  cv_mean?: number | null;
+  /** Spread across folds, as a population standard deviation. Small means the score
+   *  does not depend much on which rows the model happened to see. */
+  cv_std?: number | null;
+  /** Every fold's score, so the mean can be checked rather than taken on trust. */
+  cv_scores?: number[];
+  cv_folds?: number;
+  cv_feasible?: boolean;
+  cv_reason?: string;
+  cv_failed_folds?: number;
+  /** False throughout, and shown rather than hidden: the column transformations were
+   *  fitted once on the whole training partition by the preprocessing stage, so folds
+   *  share them. See `services/evaluation.py`. */
+  preprocessing_fitted_per_fold?: boolean;
+
+  /** The primary metric on the rows the model was fitted on. Never ranked by. */
+  train_score?: number | null;
+  /** `train_score` minus `cv_mean`. Large means the model knows its training rows
+   *  better than it knows the pattern behind them. */
+  generalization_gap?: number | null;
+  /** How long one prediction pass over the held-out rows took. */
+  inference_ms?: number;
+  inference_rows?: number;
+
+  /** The heuristic reading of the two scores above. `verdict` is one of a closed set;
+   *  `detail` is the sentence to show; `evidence` is what it was derived from. The
+   *  wording is hedged on purpose — these are thresholds, not proofs. */
+  diagnosis?: {
+    verdict:
+      | "good_generalization"
+      | "overfitting"
+      | "underfitting"
+      | "unstable"
+      | "insufficient_evidence";
+    label: string;
+    detail: string;
+    evidence: Record<string, number | null>;
+  };
+  /** True on exactly one row: the model the selection rules chose. */
+  recommended?: boolean;
 };
 
 export type Leaderboard = {
   task: string;
   primary_metric: string;
   best_family: string | null;
+  /**
+   * How the recommendation was reached.
+   *
+   * `basis` is `"cv"` when the ordering came from cross-validated scores and
+   * `"fallback"` when nothing could be cross-validated and the held-out score had to
+   * order the table instead — a distinction the interface shows, because in the second
+   * case the winner was chosen with the same rows it is scored on. Absent on
+   * leaderboards stored before this existed.
+   */
+  selection?: {
+    order: string[];
+    recommended: string | null;
+    basis: "cv" | "fallback";
+    tie_tolerance: number;
+    /** Families whose CV mean was within `tie_tolerance` of the leader, so the
+     *  tie-break rules decided between them. */
+    contenders: string[];
+    /** Deterministic and rule-based. No model wrote this sentence. */
+    explanation: string;
+  };
   /**
    * The strongest trivial model, not the conventional one.
    *
@@ -699,7 +770,13 @@ export type Recommendation = {
 
 export type Run = {
   id: string;
-  status: "running" | "succeeded" | "failed";
+  /**
+   * `queued` is a run that exists but has not been picked up yet — the work happens in
+   * a worker process, and it may sit behind other people's runs before it starts. It
+   * is a separate state from `running` on purpose: the two look identical to someone
+   * waiting, and only one of them means a machine is actually doing something.
+   */
+  status: "queued" | "running" | "succeeded" | "failed";
   dataset_id: string;
   plan_id: string;
   plan_version: number;
@@ -865,6 +942,12 @@ export const api = {
     options?: Partial<PlanOptions>,
   ) => request<Plan>(`/api/plans/${planId}`, put({ columns, options: options ?? null })),
 
+  /**
+   * Queue a run of this plan. Resolves as soon as the run row exists and the work is
+   * queued — with a run whose status is `queued`, not a finished one. Watch the
+   * progress stream for the narration and re-read the run with `readRun` when it is
+   * over; `PlanReview.execute` is the worked example.
+   */
   runPlan: (planId: string, stream?: string) =>
     request<Run>(`/api/plans/${planId}/run`, {
       method: "POST",
@@ -884,22 +967,18 @@ export const api = {
 
   // --- training, explainability and the recommendation ------------------------------
   //
-  // Two ways to train, and they are not alternatives so much as different answers to
-  // "when do I find out".
+  // There is one way to train, and it is a job. `startTrainingJob` returns as soon as
+  // the work is queued and reports the six fits on a stream; the leaderboard is read
+  // with `readModels` once the job has succeeded.
   //
-  // `trainRun` is a long POST: the backend trains synchronously and returns the
-  // leaderboard. About a second on the bundled sample, minutes on a large file, and
-  // the caller shows a pending state throughout. It is unchanged and still supported.
-  //
-  // `startTrainingJob` returns as soon as the chord is queued and reports the six fits
-  // on a stream, which is what the plan screen uses. The fitting happens in Celery
-  // worker processes, so it survives a restart of the web server and does not compete
-  // with it for CPU — the reason the in-process executor was removed. The broker costs
-  // something, and that cost is reported rather than hidden: see `concurrency` on the
-  // leaderboard, which separates the executor's own overhead from the fitting.
-
-  trainRun: (runId: string) =>
-    request<Leaderboard>(`/api/runs/${runId}/train`, { method: "POST" }),
+  // It used to be two. A synchronous `trainRun` held the request open for the length
+  // of the fitting and handed back the finished leaderboard, which was simpler for one
+  // person on their own machine and untenable for more than one — the models were
+  // fitted inside the process answering HTTP. Both it and the endpoint behind it are
+  // gone, so there is no longer a path by which a model is fitted anywhere but a Celery
+  // worker. The broker costs something, and that cost is reported rather than hidden:
+  // see `concurrency` on the leaderboard, which separates the queue's own overhead
+  // from the fitting.
 
   readModels: (runId: string) => request<Leaderboard>(`/api/runs/${runId}/models`),
 

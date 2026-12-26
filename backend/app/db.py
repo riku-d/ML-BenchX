@@ -252,6 +252,20 @@ if DATABASE_URL.startswith("sqlite"):
         """
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        # Write-ahead logging and a patient writer, both of which only started to
+        # matter when runs moved to worker processes. Before that one process wrote to
+        # this file; now a worker writes the run row and its progress while the web
+        # process serves reads of both. SQLite's default rollback journal makes a reader
+        # and a writer exclude each other, and its default busy timeout is zero — so the
+        # second writer does not wait, it fails immediately with "database is locked".
+        # WAL lets readers carry on through a write, and five seconds is far longer than
+        # any statement here holds the lock.
+        #
+        # Neither is a substitute for PostgreSQL under real concurrency, which is what
+        # the deployment notes say to use. They make the SQLite default honest for one
+        # person with a worker, rather than a file that corrupts a run under timing.
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=5000")
         cursor.close()
 
 
@@ -731,18 +745,69 @@ class TrainingJob(TimestampedProjectMixin, Base):
     error: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
 
+class ProgressEvent(TimestampedProjectMixin, Base):
+    """One thing that happened during a preprocessing run, visible to every process.
+
+    This used to be a ring buffer in memory, and that was right while a run happened
+    inside the request that asked for it: one process produced the events and the same
+    process served them. Runs are queued to workers now, so the buffer was written in
+    one process and read in another — which is to say never read. The narration went
+    silent while every other part of the run kept working, which is the worst shape a
+    bug can have.
+
+    Keyed by *stream id* rather than by run id, because a stream id is not always a run:
+    a browser subscribes to a token of its own before the run exists, so that it cannot
+    miss the first events, and that token has no row anywhere. One emit writes one row
+    per stream it is addressed to, exactly as the buffer kept one copy per stream.
+
+    Bounded two ways, because this is a log nobody prunes by hand: each stream keeps its
+    last ``PROGRESS_BUFFER`` events, and events older than ``PROGRESS_TTL_SECONDS`` are
+    dropped wholesale. A progress event has no value once the run it describes is over
+    and read — the §5 log artifact is the durable record, and it is written by the run
+    itself.
+    """
+
+    __tablename__ = "progress_events"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+
+    #: The stream this copy belongs to: a run id, or a client's own token. No foreign
+    #: key, deliberately — a token names no row, and a run deleted while a browser is
+    #: still reading its tail should not take the tail with it.
+    stream_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+
+    #: Monotonic within a stream. What a client resumes from after a dropped
+    #: connection, via ``Last-Event-ID``.
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    #: Whether this is the event that ends the stream. Stored rather than derived so
+    #: that "has this finished?" is an indexed lookup and not a scan of every event.
+    terminal: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    #: The §C1 event, exactly as the stream serves it.
+    event: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+
+    __table_args__ = (
+        UniqueConstraint("stream_id", "seq", name="uq_progress_event_seq"),
+    )
+
+
 class TrainingEvent(TimestampedProjectMixin, Base):
     """One thing that happened during a training job, visible to every process.
 
-    Preprocessing progress lives in a ring buffer in memory, which is right for it: it
-    is produced and consumed inside one process, inside one request. Training progress
-    cannot work that way. The six fits happen in worker processes that share no memory
-    with the server holding the browser's connection, so an in-memory buffer there would
-    be written in one process and read in another, which is to say never read.
+    The same reasoning as :class:`ProgressEvent`, arrived at first. The six fits happen
+    in worker processes that share no memory with the server holding the browser's
+    connection, so an in-memory buffer would be written in one process and read in
+    another.
 
     A table is the one place every process can already reach, whatever the broker is —
     and unlike a Redis channel it is still there after a restart, so a job that finished
     while nobody was watching can still be replayed.
+
+    Kept separate from :class:`ProgressEvent` rather than merged into it: this one is
+    keyed by a job that exists, cascades with it, and is part of the job's permanent
+    record, where progress events are a capped, throwaway narration keyed by anything a
+    client cares to name.
     """
 
     __tablename__ = "training_events"

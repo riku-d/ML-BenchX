@@ -8,6 +8,12 @@ frontend/dist/
 
 # Local database and stored uploads/pipelines
 backend/mlbenchx.db
+# SQLite's write-ahead log and its shared-memory index. They appear now that the
+# connection opens in WAL mode — which it does because a worker process and the web
+# process write to this file at the same time. They are part of the database, not
+# separate artifacts, and committing them would commit a torn copy of it.
+backend/mlbenchx.db-wal
+backend/mlbenchx.db-shm
 backend/storage/
 
 # Generated on demand by backend/tests/fixtures/generate.py — ~10 MB

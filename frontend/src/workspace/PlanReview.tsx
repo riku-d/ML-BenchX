@@ -22,7 +22,7 @@
  * stale, and the failure would be an action the backend rejects after the user chose it.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -59,9 +59,10 @@ import { PreprocessingReplay } from "./PreprocessingReplay";
 import { RunTheatre } from "./RunTheatre";
 import { TrainingTheatre } from "./TrainingTheatre";
 import { AdvisorPanel } from "./AdvisorPanel";
+import { DiagnosisChip, ModelEvidence, SelectionNote } from "./ModelEvidence";
 // Note: `Tooltip` in this file is recharts', not ours. The vocabulary tooltip arrives
 // through `Term`, which wraps the shared one, so the two never have to share a name.
-import { Code2, Database, PlayCircle, Sparkles } from "lucide-react";
+import { ChevronRight, Code2, Database, PlayCircle, Sparkles } from "lucide-react";
 import { describeStats } from "../explain/stats";
 import { Mechanism } from "../explain/Mechanism";
 import { Term } from "../explain/Term";
@@ -529,6 +530,9 @@ function ModelsPanel({
   const [reuse, setReuse] = useState<ReuseStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [stage, setStage] = useState<string>("");
+  // Which leaderboard row is showing its working. One at a time: several open at
+  // once turns the table back into the wall of numbers the expansion exists to avoid.
+  const [openRow, setOpenRow] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const runId = run?.status === "succeeded" ? run.id : null;
@@ -771,32 +775,53 @@ function ModelsPanel({
               {board.split.n_train_rows.toLocaleString()} training rows and
               scored on {board.split.n_test_rows.toLocaleString()}{" "}
               <strong>held-out</strong> rows — the fold no transformer was fitted on.
-              Ranked by {primary}.
+              {board.selection?.basis === "cv" ? (
+                <>
+                  {" "}
+                  Ranked by <strong>cross-validated {primary}</strong> measured inside the
+                  training rows, so the held-out scores played no part in choosing.
+                </>
+              ) : (
+                <> Ranked by {primary}.</>
+              )}
             </p>
 
+            <SelectionNote
+              board={board}
+              recommendedLabel={
+                board.models.find((one) => one.family === board.best_family)?.label ?? null
+              }
+            />
+
+            {/* Two score columns, never one. `cv` is what the ranking was built from and
+                is therefore the column the order makes sense against; `held-out` is what
+                the chosen model went on to achieve on rows the selection never touched.
+                Merging them into one "score" column would be the single most misleading
+                simplification available here. */}
             <div className="mt-3 overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="text-faint">
                   <tr className="border-b border-line">
                     <th className="py-1 pr-2 font-normal">#</th>
                     <th className="py-1 pr-2 font-normal">Model</th>
-                    <th className="py-1 pr-2 text-right font-normal">{primary}</th>
-                    <th className="py-1 pr-2 text-right font-normal">
-                      {board.task.includes("class") ? "accuracy" : "mae"}
+                    <th className="py-1 pr-2 text-right font-normal" title={`Mean ${primary} across cross-validation folds of the training rows. The ranking is built from this column.`}>
+                      cv {primary}
                     </th>
-                    <th className="py-1 pr-2 text-right font-normal">
-                      {board.task.includes("class") ? "roc_auc" : "rmse"}
+                    <th className="py-1 pr-2 text-right font-normal" title="Spread across folds. Small means the score barely depends on which rows the model saw.">
+                      ± sd
                     </th>
-                    <th className="py-1 pr-2 text-right font-normal">rows used</th>
-                    <th className="py-1 pr-2 text-right font-normal">ms</th>
-                    <th className="py-1 font-normal">vs. baseline</th>
+                    <th className="py-1 pr-2 text-right font-normal" title={`${primary} on the held-out test rows. Measured after the model was chosen; it took no part in choosing.`}>
+                      held-out
+                    </th>
+                    <th className="py-1 pr-2 text-right font-normal" title="Training score minus cross-validated score.">
+                      gap
+                    </th>
+                    <th className="py-1 pr-2 font-normal">fit</th>
+                    <th className="py-1 font-normal sr-only">details</th>
                   </tr>
                 </thead>
                 <tbody className="font-mono">
                   {board.models.map((row) => {
-                    const classification = board.task.includes("class");
-                    const second = classification ? "accuracy" : "mae";
-                    const third = classification ? "roc_auc" : "rmse";
                     if (row.status !== "succeeded") {
                       return (
                         <tr key={row.family} className="border-b border-line/50 align-top">
@@ -809,57 +834,91 @@ function ModelsPanel({
                         </tr>
                       );
                     }
-                    const best = row.rank === 1;
+                    const best = row.recommended ?? row.rank === 1;
+                    const open = openRow === row.family;
                     return (
-                      <tr
-                        key={row.family}
-                        className={`border-b border-line/50 ${best ? "bg-raised" : ""}`}
-                      >
-                        <td className="py-1 pr-2 text-faint">{row.rank}</td>
-                        <td className="py-1 pr-2 font-sans">
-                          {row.label}
-                          {best ? <span className="ml-2 text-accent">★ best</span> : null}
-                          {row.sampled ? (
-                            <span
-                              className="ml-2 text-[10px] text-warn"
-                              title={row.sampling_note}
-                            >
-                              sampled
-                            </span>
-                          ) : null}
-                        </td>
-                        <td className="py-1 pr-2 text-right">
-                          {metric(row.primary_metric_value)}
-                        </td>
-                        <td className="py-1 pr-2 text-right text-muted">
-                          {metric(row.metrics?.[second] as number | null)}
-                        </td>
-                        <td className="py-1 pr-2 text-right text-muted">
-                          {metric(row.metrics?.[third] as number | null)}
-                        </td>
-                        <td className="py-1 pr-2 text-right text-muted">
-                          {row.n_train_rows_used?.toLocaleString()}
-                        </td>
-                        <td className="py-1 pr-2 text-right text-faint">{row.train_ms}</td>
-                        <td className="py-1 font-sans">
-                          {row.beats_baseline === undefined ? (
-                            <span className="text-faint">—</span>
-                          ) : row.beats_baseline ? (
-                            <span className="text-good">
-                              +{metric(row.margin_over_baseline, 3)}
-                            </span>
-                          ) : (
-                            <span className="text-warn">
-                              no better ({metric(row.margin_over_baseline, 3)})
-                            </span>
-                          )}
-                        </td>
-                      </tr>
+                      <Fragment key={row.family}>
+                        <tr
+                          className={`cursor-pointer border-b border-line/50 ${best ? "bg-raised" : ""} hover:bg-raised/60`}
+                          onClick={() => setOpenRow(open ? null : row.family)}
+                        >
+                          <td className="py-1 pr-2 text-faint">{row.rank}</td>
+                          <td className="py-1 pr-2 font-sans">
+                            {row.label}
+                            {/* "recommended" is a claim about *how* this row was
+                                chosen, so it is only made where a cross-validated
+                                selection actually made it. On a leaderboard stored
+                                before this existed there is no such choice, and the top
+                                row is simply the one that scored highest on the held-out
+                                rows — which is the thing this whole feature exists to
+                                stop presenting as a recommendation. */}
+                            {best ? (
+                              <span className="ml-2 text-accent">
+                                ★ {row.recommended ? "recommended" : "best on held-out"}
+                              </span>
+                            ) : null}
+                            {row.sampled ? (
+                              <span
+                                className="ml-2 text-[10px] text-warn"
+                                title={row.sampling_note}
+                              >
+                                sampled
+                              </span>
+                            ) : null}
+                          </td>
+                          <td className="py-1 pr-2 text-right">
+                            {row.cv_mean === null || row.cv_mean === undefined
+                              ? <span className="text-faint" title={row.cv_reason}>—</span>
+                              : metric(row.cv_mean)}
+                          </td>
+                          <td className="py-1 pr-2 text-right text-muted">
+                            {row.cv_std === null || row.cv_std === undefined
+                              ? "—"
+                              : row.cv_std.toFixed(3)}
+                          </td>
+                          <td className="py-1 pr-2 text-right text-muted">
+                            {metric(row.primary_metric_value)}
+                          </td>
+                          <td className="py-1 pr-2 text-right text-muted">
+                            {row.generalization_gap === null ||
+                            row.generalization_gap === undefined
+                              ? "—"
+                              : row.generalization_gap.toFixed(3)}
+                          </td>
+                          <td className="py-1 pr-2 font-sans">
+                            <DiagnosisChip row={row} />
+                          </td>
+                          <td className="py-1 text-right">
+                            <ChevronRight
+                              size={13}
+                              className={`inline text-faint transition-transform ${open ? "rotate-90" : ""}`}
+                              aria-hidden
+                            />
+                          </td>
+                        </tr>
+                        {open ? (
+                          <tr>
+                            <td colSpan={8} className="p-0">
+                              <ModelEvidence
+                                row={row}
+                                metric={primary}
+                                baselineValue={baselineValue}
+                              />
+                            </td>
+                          </tr>
+                        ) : null}
+                      </Fragment>
                     );
                   })}
                 </tbody>
               </table>
             </div>
+            <p className="mt-1.5 text-[11px] text-faint">
+              {board.selection?.basis === "cv"
+                ? `Ordered by cross-validated ${primary} on the training rows.`
+                : `Ordered by held-out ${primary} — this leaderboard predates cross-validated selection, so it has no fold scores.`}{" "}
+              Click a row for the rest of its held-out metrics.
+            </p>
 
             <div className="mt-3 grid gap-2 sm:grid-cols-3">
               <div
@@ -1298,10 +1357,11 @@ export function PlanReview({
     setError(null);
     setEvents([]);
 
-    // Subscribed before the run is asked for, and that order is the whole point: the
-    // call below is synchronous on the server, so the run's own id does not exist here
-    // until the work is already over. The token is how this screen can watch a run it
-    // has not yet started.
+    // Subscribed before the run is asked for, and that order is still the whole point.
+    // The call below now hands back the run's id immediately, so this screen *could*
+    // watch `runs/{id}/stream` instead — but the worker can start before that
+    // subscription is open, and the first events would be gone. A token of our own,
+    // opened first, cannot miss them.
     const token = progressToken();
     let settle: () => void = () => {};
     const closed = new Promise<void>((resolve) => {
@@ -1314,16 +1374,40 @@ export function PlanReview({
     });
 
     try {
-      const next = await api.runPlan(plan.id, token);
-      setRun(next);
+      const queued = await api.runPlan(plan.id, token);
+      setRun(queued);
 
-      // The POST resolves when the work is done, but the stream's last events are still
-      // in flight — measured at about 40ms behind. Closing the connection here, as this
-      // did at first, cut off the event that says the run finished, and the stage strip
-      // was left spinning on a run that was already over. So: wait for the stream to
-      // close itself, and only give up on it after a second and a half.
-      await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 1500))]);
-      return next;
+      // The POST now resolves when the run is *queued*, so the wait below is the run
+      // itself rather than the tail of a stream that had already finished. Two things
+      // can end it, and both are needed: the stream closing is the normal signal and
+      // arrives the moment the worker is done, and the poll is the backstop for a
+      // dropped connection — without it a run that finished while the stream was down
+      // would leave this screen spinning until the timeout.
+      const deadline = Date.now() + 15 * 60 * 1000;
+      // `polling` is what stops this loop when the *stream* wins the race. Without it
+      // the loop is not cancelled by `Promise.race` — nothing is — and it keeps asking
+      // for the run every 1.5s until the deadline, fifteen minutes after the run
+      // finished. Run a plan four times and four of these are in flight at once.
+      let polling = true;
+      const settled = (async () => {
+        while (polling && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          if (!polling) return;
+          const latest = await api.readRun(queued.id).catch(() => null);
+          if (latest && latest.status !== "queued" && latest.status !== "running") {
+            return;
+          }
+        }
+      })();
+      await Promise.race([closed, settled]);
+      polling = false;
+
+      // Read back rather than trusting either signal: the stream says what happened,
+      // the run row *is* what happened, and it is the row the rest of this screen is
+      // rendered from.
+      const finished = await api.readRun(queued.id).catch(() => queued);
+      setRun(finished);
+      return finished;
     } catch (exc) {
       setError(exc instanceof Error ? exc.message : "The run could not be started.");
       return null;

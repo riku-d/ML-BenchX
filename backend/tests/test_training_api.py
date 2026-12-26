@@ -52,10 +52,18 @@ def trained_run(client: TestClient) -> dict:
     run_body = run.json()
     assert run_body["status"] == "succeeded", run_body
 
-    trained = client.post(f"/api/runs/{run_body['id']}/train")
-    assert trained.status_code in (200, 201), trained.text
+    # Training is a job, not a request that waits: the POST returns 202 with something
+    # to watch, and the leaderboard is read from the run once that job has succeeded.
+    # Eagerly — which is how the suite runs Celery — the chord finishes inside this
+    # call, so the job is already terminal by the time the response is parsed.
+    started = client.post(f"/api/runs/{run_body['id']}/training-jobs", json={"force": True})
+    assert started.status_code == 202, started.text
+    assert started.json()["status"] in {"running", "succeeded"}, started.json()
 
-    return {"dataset_id": dataset_id, "run_id": run_body["id"], "board": trained.json()}
+    board = client.get(f"/api/runs/{run_body['id']}/models")
+    assert board.status_code == 200, board.text
+
+    return {"dataset_id": dataset_id, "run_id": run_body["id"], "board": board.json()}
 
 
 def test_training_returns_six_families_with_held_out_scores(trained_run: dict) -> None:

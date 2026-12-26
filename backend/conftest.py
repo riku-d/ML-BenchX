@@ -65,8 +65,8 @@ def clean_db():
     Base.metadata.create_all(engine)
 
 
-@pytest.fixture(autouse=True)
-def eager_celery(monkeypatch):
+@pytest.fixture(scope="session", autouse=True)
+def eager_celery():
     """Run every chord in this process, synchronously, for the whole suite.
 
     Autouse, and here rather than in one test file, because training is now Celery's
@@ -76,12 +76,22 @@ def eager_celery(monkeypatch):
     it carries; it does not exercise a broker, and nothing here claims it does. The real
     thing is run against worker processes by hand.
 
+    **Session-scoped, and not on ``monkeypatch``.** Both of those are the same bug found
+    once. ``monkeypatch`` is function-scoped, so a fixture of any wider scope is built
+    *before* it applies — and the expensive fixtures here are module-scoped precisely
+    because training six families is slow. The result was a module-scoped fixture that
+    dispatched for real, got its ``202``, and then waited three minutes for a worker
+    that was never going to exist. A session-scoped fixture is set up before anything
+    else and covers them all.
+
     One honest consequence: eagerly, the whole chord finishes *inside* the dispatch
     call, so a job is already succeeded when the POST returns. A test that wants to see
     a job mid-flight cannot get one this way, and says so rather than pretending.
     """
     from app.celery_app import celery
 
-    monkeypatch.setattr(celery.conf, "task_always_eager", True, raising=False)
-    monkeypatch.setattr(celery.conf, "task_eager_propagates", True, raising=False)
-    return celery
+    before = (celery.conf.task_always_eager, celery.conf.task_eager_propagates)
+    celery.conf.task_always_eager = True
+    celery.conf.task_eager_propagates = True
+    yield celery
+    celery.conf.task_always_eager, celery.conf.task_eager_propagates = before
