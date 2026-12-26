@@ -72,8 +72,14 @@ from app.schemas import (
     PreprocessRequest,
     ProfileResponse,
 )
-from app.services import explain, profile as profiling
-from app.services.glassbox import PreprocessingResult, export_script, fit_preprocessing
+from app.services import advisor, explain, problems as problem_service, profile as profiling
+from app.services.fingerprint import FINGERPRINT_VERSION, content_hash
+from app.services.glassbox import (
+    PreprocessingResult,
+    export_script,
+    fit_preprocessing,
+    profile_frame,
+)
 from app.services.health import assess
 from app.services.ingest import (
     IngestError,
@@ -410,6 +416,12 @@ def _ingest_dataset(
         # "health" on two screens is how a user stops trusting either.
         health_score=assess(ingested.frame).score,
         cleaning=list(ingested.cleaning),
+        # Computed here, on the parsed frame, because this is the one moment the frame
+        # and the row exist together. Every later reuse decision is a lookup on this
+        # value, so a dataset that missed it can never hit the cache — which is why it
+        # is written on the way in rather than lazily on first training.
+        content_hash=content_hash(ingested.frame),
+        fingerprint_version=FINGERPRINT_VERSION,
     )
     session.add(dataset)
     session.flush()
@@ -820,6 +832,52 @@ async def list_datasets(
 async def get_dataset(dataset_id: str, session: Session = Depends(get_session)) -> Any:
     dataset = _get_dataset(dataset_id, session)
     return _dataset_detail(dataset, None, session)
+
+
+@app.get(
+    "/api/datasets/{dataset_id}/problems",
+    responses={404: {"model": ErrorResponse}},
+    summary="What questions this dataset could answer",
+)
+async def get_problems(
+    dataset_id: str,
+    limit: int = 8,
+    session: Session = Depends(get_session),
+) -> Any:
+    """The prediction problems this file supports, for a user who has not chosen one.
+
+    This is the step before planning. The candidates are measured from the file, so the
+    list can never offer something the planner would then refuse; the advisory layer is
+    then given that list and may reword and reorder it, which is the one part of this a
+    language model is better at than a rule. With no key, or a failed call, the measured
+    wording is served and ``advisor.used`` is false — the screen works either way, and
+    says which it got.
+
+    ``not_predictable`` is part of the answer rather than an omission: a user looking
+    for a column that is not on the list is owed the reason it is not.
+    """
+    dataset = _get_dataset(dataset_id, session)
+    ingested = _reload(dataset)
+    frame = ingested.frame
+    profiles = profile_frame(frame)
+
+    measured, rejected = problem_service.candidates(
+        frame, profiles, limit=min(max(limit, 1), 25)
+    )
+
+    advice = advisor.advise_problems(
+        session,
+        dataset_id=dataset.id,
+        frame=frame,
+        profiles=profiles,
+        measured=measured,
+        filename=dataset.filename,
+    )
+    session.commit()
+
+    return problem_service.as_payload(
+        advice.problems, rejected, advisor=advice.to_dict()
+    )
 
 
 @app.get(

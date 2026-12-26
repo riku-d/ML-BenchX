@@ -121,12 +121,24 @@ def _client():
     return genai.Client(api_key=os.environ[ENV_KEY])
 
 
-def call_gemini(payload: dict[str, Any], *, model: str | None = None) -> Reply:
+def call_gemini(
+    payload: dict[str, Any],
+    *,
+    model: str | None = None,
+    instruction: str | None = None,
+    schema: Any = None,
+) -> Reply:
     """Ask Gemini about this payload and return its raw JSON text.
 
     One retry, and only for a failure that might be transient. A 4xx is the request
     being wrong, and sending the same wrong request again wastes a person's quota to
     get the same answer.
+
+    ``instruction`` and ``schema`` default to the preprocessing advice the plan screen
+    asks for. They are parameters so that the second question this product asks — which
+    problems the file could answer, in ``advisor/problems.py`` — goes through the same
+    transport, the same retry rule, the same timeout and the same error handling, rather
+    than through a copy of them.
 
     Raises:
         GeminiError: on any failure. The caller's job is to carry on without an answer,
@@ -138,18 +150,20 @@ def call_gemini(payload: dict[str, Any], *, model: str | None = None) -> Reply:
 
     from app.services.advisor.prompt import SYSTEM_INSTANCE_SCHEMA, SYSTEM_INSTRUCTION
 
+    instruction = instruction or SYSTEM_INSTRUCTION
+    schema = schema if schema is not None else SYSTEM_INSTANCE_SCHEMA
     chosen = model or config.LLM_MODEL
     client = _client()
     body = json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
     settings = types.GenerateContentConfig(
-        system_instruction=SYSTEM_INSTRUCTION,
+        system_instruction=instruction,
         # Zero temperature and top_p 1: the same payload must produce the same advice,
         # or the product stops being reproducible the moment the advisor is on.
         temperature=0.0,
         top_p=1.0,
         response_mime_type="application/json",
-        response_schema=SYSTEM_INSTANCE_SCHEMA,
+        response_schema=schema,
         http_options=types.HttpOptions(timeout=config.LLM_TIMEOUT_SECONDS * 1000),
     )
 

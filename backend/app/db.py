@@ -75,6 +75,7 @@ __all__ = [
     "Compilation",
     "HistoryEntry",
     "ExperimentRecord",
+    "CachedResult",
     "engine",
     "SessionLocal",
     "session_scope",
@@ -123,6 +124,18 @@ class Dataset(TimestampedProjectMixin, Base):
     health_score: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
     #: Sentences describing each format repair applied on the way in.
     cleaning: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+
+    #: Digest of the parsed table's contents — see ``services/fingerprint.py``. This is
+    #: what makes "someone already ran this exact data" a lookup rather than a guess,
+    #: and it is deliberately not the hash of the uploaded bytes: the same sheet
+    #: re-saved is the same dataset, and a cache keyed on bytes would miss it.
+    #:
+    #: Nullable because rows uploaded before Stage 8 existed have none, and a dataset
+    #: without one simply never hits the cache.
+    content_hash: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    #: The fingerprint scheme ``content_hash`` was computed under. Compared before two
+    #: hashes are ever called equal.
+    fingerprint_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
     profile: Mapped["Profile | None"] = relationship(
         back_populates="dataset", cascade="all, delete-orphan", uselist=False
@@ -583,6 +596,101 @@ class ExperimentRecord(TimestampedProjectMixin, Base):
 
 
 # --------------------------------------------------------------------------------------
+# Reuse — a finished experiment, kept so the next person does not repeat it
+# --------------------------------------------------------------------------------------
+#
+# Training six families is the expensive part of this product, and it is also the most
+# repeatable: the same table, the same target and the same task produce the same
+# leaderboard, because every stage between them is seeded. When that triple has been
+# seen before there is nothing to learn from doing it again, only time to spend.
+#
+# This table is that memory. It is separate from `experiment_records` on purpose, and
+# the difference is worth stating because the two look alike:
+#
+#   `experiment_records` is a *corpus*. It answers "which family tends to win on
+#   datasets shaped like this one", across many different datasets, by similarity. It
+#   is deliberately lossy — meta-features, not data.
+#
+#   `cached_results` is an *index*. It answers "has exactly this experiment already been
+#   run", by identity, and returns the actual leaderboard and explanation that were
+#   produced. Nothing about it is approximate.
+#
+# Answering the first question with the second would be a recommendation built from one
+# neighbour; answering the second with the first would be serving someone else's numbers
+# for their data.
+
+
+class CachedResult(TimestampedProjectMixin, Base):
+    """One finished experiment, keyed by the data and the question asked of it.
+
+    The two stored payloads are the exact ``models`` and ``explain`` artifacts the
+    original run wrote, so a cache hit serves the same bytes the original user saw
+    rather than a reconstruction of them. They are JSON columns rather than storage
+    keys because a hit must not depend on the original run's artifacts still existing:
+    datasets get deleted, and the point of this table is to outlive the run that
+    filled it.
+
+    ``source_run_id`` is kept for provenance — a hit says whose experiment it is
+    serving and when — but deliberately carries no foreign key. The run it names may be
+    deleted along with its dataset, and that must not take the cached result with it.
+    """
+
+    __tablename__ = "cached_results"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+
+    #: The identity half of the key: see ``services/fingerprint.py``.
+    content_hash: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    fingerprint_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    #: The question half of the key. The same table asked a different question is a
+    #: different experiment and gets its own row.
+    target: Mapped[str] = mapped_column(String(255), nullable=False)
+    task: Mapped[str] = mapped_column(String(32), nullable=False)
+
+    #: Promoted out of ``models`` so a list of what is cached is a query rather than a
+    #: scan through six JSON documents.
+    best_family: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    primary_metric: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    primary_metric_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    #: The leaderboard and the winner's explanation, exactly as they were served.
+    models: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    explain: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+
+    #: What it cost the first time, so a hit can say what it saved.
+    training_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    #: Provenance, shown to whoever gets the hit. No foreign key — see the class
+    #: docstring.
+    source_run_id: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    source_dataset_id: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    source_filename: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+
+    n_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    n_columns: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    #: How many times this row has been served. A counter rather than a log: the
+    #: interesting number is "did reuse happen", and a row per hit would be a table
+    #: that grows with traffic for an answer nobody asks per-event.
+    hits: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_hit_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        #: One row per experiment. Training the same thing twice — which happens when a
+        #: user forces a retrain — updates this row rather than adding a second answer
+        #: to the same question.
+        UniqueConstraint(
+            "content_hash",
+            "fingerprint_version",
+            "target",
+            "task",
+            name="uq_cached_result_identity",
+        ),
+    )
+
+
+# --------------------------------------------------------------------------------------
 # Training jobs
 # --------------------------------------------------------------------------------------
 #
@@ -611,7 +719,7 @@ class TrainingJob(TimestampedProjectMixin, Base):
     #: ``threads`` or ``celery`` — which executor actually ran it, recorded rather than
     #: inferred from configuration, because configuration changes and this row is
     #: evidence about a job that already happened.
-    backend: Mapped[str] = mapped_column(String(16), nullable=False, default="threads")
+    backend: Mapped[str] = mapped_column(String(16), nullable=False, default="celery")
 
     #: Celery's id for the chord, where there was one. Null on the thread path.
     dispatch_id: Mapped[str | None] = mapped_column(String(64), nullable=True)

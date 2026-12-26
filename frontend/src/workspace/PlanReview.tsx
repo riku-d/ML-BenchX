@@ -46,6 +46,7 @@ import {
   type PlanWarning,
   type Recommendation,
   type Run,
+  type ReuseStatus,
   type RunProgressEvent,
   type TrainProgressEvent,
   type TrainingJob,
@@ -53,12 +54,14 @@ import {
   watchProgress,
   watchTrainingJob,
 } from "../api";
+import { ModelExplanation } from "./ModelExplanation";
+import { PreprocessingReplay } from "./PreprocessingReplay";
 import { RunTheatre } from "./RunTheatre";
 import { TrainingTheatre } from "./TrainingTheatre";
 import { AdvisorPanel } from "./AdvisorPanel";
 // Note: `Tooltip` in this file is recharts', not ours. The vocabulary tooltip arrives
 // through `Term`, which wraps the shared one, so the two never have to share a name.
-import { Code2, Sparkles } from "lucide-react";
+import { Code2, Database, PlayCircle, Sparkles } from "lucide-react";
 import { describeStats } from "../explain/stats";
 import { Mechanism } from "../explain/Mechanism";
 import { Term } from "../explain/Term";
@@ -66,6 +69,7 @@ import {
   Badge,
   Button,
   Dialog,
+  Disclosure,
   EmptyState,
   Fact,
   PanelHeading,
@@ -519,6 +523,10 @@ function ModelsPanel({
   const [trainEvents, setTrainEvents] = useState<TrainProgressEvent[]>([]);
   const [explanation, setExplanation] = useState<Explanation | null>(null);
   const [advice, setAdvice] = useState<Recommendation | null>(null);
+  /** Whether training would be answered from a previous identical experiment. Asked
+   *  before the user commits, so the button can say what it will actually do — a
+   *  leaderboard that appears in 40 ms with no warning reads as a bug. */
+  const [reuse, setReuse] = useState<ReuseStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [stage, setStage] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
@@ -550,6 +558,10 @@ function ModelsPanel({
       .recommendation(runId)
       .then((value) => live && setAdvice(value))
       .catch(() => undefined);
+    api
+      .reuseStatus(runId)
+      .then((value) => live && setReuse(value))
+      .catch(() => undefined);
     return () => {
       live = false;
     };
@@ -563,7 +575,7 @@ function ModelsPanel({
    * a freshly uploaded dataset — the button did not exist until a run did. One press now
    * does both, and says which part it is on.
    */
-  const train = useCallback(async () => {
+  const train = useCallback(async (force = false) => {
     setBusy(true);
     setError(null);
     try {
@@ -582,9 +594,13 @@ function ModelsPanel({
       // and the six fits report themselves on the job's stream while it runs. The old
       // call blocked until the leaderboard was ready, which is why the stage could only
       // ever say "Fitting six models…" — by the time anything was known, it was over.
-      setStage("Fitting six models…");
+      setStage(
+        !force && reuse?.available
+          ? "Fetching the stored result…"
+          : "Fitting six models…",
+      );
       setTrainEvents([]);
-      const started = await api.startTrainingJob(target.id);
+      const started = await api.startTrainingJob(target.id, force);
       setJob(started);
 
       let settle: () => void = () => {};
@@ -622,6 +638,12 @@ function ModelsPanel({
         .recommendation(target.id)
         .then(setAdvice)
         .catch(() => undefined);
+      // The cache has changed state either way: a forced retrain has just refilled it,
+      // and a first training has just created it.
+      api
+        .reuseStatus(target.id)
+        .then(setReuse)
+        .catch(() => undefined);
     } catch (exc) {
       setError(
         exc instanceof ApiError ? exc.message : "Training failed before it could report.",
@@ -630,7 +652,7 @@ function ModelsPanel({
       setBusy(false);
       setStage("");
     }
-  }, [run, onRunPlan]);
+  }, [run, onRunPlan, reuse?.available]);
 
   const showTheatre = trainEvents.length > 0 || (job !== null && busy);
   const primary = board?.primary_metric ?? "";
@@ -644,10 +666,55 @@ function ModelsPanel({
       {/* ---- Stage 5: train ------------------------------------------------------ */}
       <div>
         <PanelHeading>Six candidate models</PanelHeading>
+        {/* Said before the button is pressed, not after. A leaderboard that appears
+            instantly with no explanation reads as a bug; one that was announced reads
+            as the feature it is. */}
+        {reuse?.available && !board ? (
+          <div className="rise card mt-2 p-3.5">
+            <p className="flex flex-wrap items-center gap-2">
+              <Database size={14} className="shrink-0 text-[var(--color-info)]" aria-hidden />
+              <span className="text-[13px] font-medium text-text">
+                This exact data has been trained before
+              </span>
+              <Badge tone="info">no fitting needed</Badge>
+            </p>
+            <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted">
+              Someone already asked this file to predict{" "}
+              <span className="font-mono text-[11.5px] text-text">{run?.target}</span>
+              {reuse.source_filename ? (
+                <>
+                  {" "}(as{" "}
+                  <span className="font-mono text-[11.5px] text-text">
+                    {reuse.source_filename}
+                  </span>
+                  )
+                </>
+              ) : null}
+              . The six models were fitted then, in{" "}
+              <span className="tnum">
+                {((reuse.original_training_ms ?? 0) / 1000).toFixed(1)}s
+              </span>
+              , and that leaderboard is stored — so it can be shown now instead of fitted
+              again.
+            </p>
+          </div>
+        ) : null}
+
         <div className="mt-2 flex flex-wrap items-center gap-3">
-          <Button onClick={train} disabled={busy}>
-            {busy ? "Working…" : board ? "Train again" : "Train six models"}
+          <Button onClick={() => void train()} disabled={busy}>
+            {busy
+              ? "Working…"
+              : board
+                ? "Train again"
+                : reuse?.available
+                  ? "Show the stored result"
+                  : "Train six models"}
           </Button>
+          {reuse?.available && !busy ? (
+            <Button variant="ghost" size="sm" onClick={() => void train(true)}>
+              Fit them again anyway
+            </Button>
+          ) : null}
           {busy && !trainEvents.length ? (
             <span className="flex items-center gap-2 text-xs text-muted">
               <Spinner /> {stage}
@@ -678,8 +745,30 @@ function ModelsPanel({
 
         {board ? (
           <>
+            {/* A leaderboard that was served rather than fitted says so, at the top,
+                in the same place the reader looks for how it was produced. `board.reuse`
+                is present only on a served one. */}
+            {board.reuse ? (
+              <p className="card mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 p-2.5 text-[12px] text-muted">
+                <Database size={13} className="shrink-0 text-[var(--color-info)]" aria-hidden />
+                <span>
+                  These numbers were not fitted just now. They come from an identical
+                  experiment on identical data
+                  {board.reuse.first_trained_at
+                    ? `, first run on ${new Date(board.reuse.first_trained_at).toLocaleDateString()}`
+                    : null}
+                  , which took{" "}
+                  <span className="tnum">
+                    {(board.reuse.original_training_ms / 1000).toFixed(1)}s
+                  </span>
+                  . Press “Fit them again anyway” to reproduce them from scratch.
+                </span>
+              </p>
+            ) : null}
+
             <p className="mt-3 text-xs text-muted">
-              Fitted on {board.split.n_train_rows.toLocaleString()} training rows and
+              {board.reuse ? "Was fitted" : "Fitted"} on{" "}
+              {board.split.n_train_rows.toLocaleString()} training rows and
               scored on {board.split.n_test_rows.toLocaleString()}{" "}
               <strong>held-out</strong> rows — the fold no transformer was fitted on.
               Ranked by {primary}.
@@ -821,32 +910,31 @@ function ModelsPanel({
       </div>
 
       {/* ---- Stage 6: explain the winner ----------------------------------------- */}
-      {explanation && explanation.status === "succeeded" ? (
+      {explanation ? (
         <div>
-          <PanelHeading>
-            {explanation.is_shap ? "SHAP explanation" : "Feature importance"}
+          <PanelHeading aside={
+            <span className="text-[11px] normal-case tracking-normal text-faint">
+              {explanation.label ? `for ${explanation.label}` : null}
+            </span>
+          }>
+            {explanation.is_shap ? "Why this model wins" : "What this model leans on"}
           </PanelHeading>
-          <p className="mt-1 text-xs text-muted">
-            <Badge tone={explanation.is_shap ? "good" : "warn"}>
-              {explanation.method_label}
-            </Badge>{" "}
-            for {explanation.label}. {explanation.sampling_note}
-          </p>
-          {explanation.fallback_reason ? (
-            <p className="mt-1 text-xs text-warn">{explanation.fallback_reason}</p>
-          ) : null}
-          <div className="mt-2">
-            <ImportanceChart features={explanation.features ?? []} />
+          <div className="mt-2.5">
+            <ModelExplanation explanation={explanation} board={board} run={run} />
           </div>
-          <p className="mt-1 text-[10px] text-faint">
-            Mean absolute contribution per feature, across the sampled held-out rows.
-            Global importance only — no per-prediction breakdown is claimed.
-          </p>
-        </div>
-      ) : explanation && explanation.status !== "succeeded" ? (
-        <div>
-          <PanelHeading>Feature importance</PanelHeading>
-          <p className="mt-1 text-xs text-warn">{explanation.reason}</p>
+
+          {/* The per-feature chart is kept, below the grouped view and collapsed. The
+              grouping is a reading aid; the measured features are the measurement, and
+              anyone who wants to see them unaggregated should not have to leave. */}
+          {explanation.status === "succeeded" && (explanation.features ?? []).length > 1 ? (
+            <Disclosure summary="Every feature, ungrouped">
+              <ImportanceChart features={explanation.features ?? []} />
+              <p className="mt-1 text-[10px] text-faint">
+                Mean absolute contribution per feature, across the sampled held-out rows.
+                Global importance only — no per-prediction breakdown is claimed.
+              </p>
+            </Disclosure>
+          ) : null}
         </div>
       ) : null}
 
@@ -1081,6 +1169,10 @@ export function PlanReview({
   const [events, setEvents] = useState<RunProgressEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [confirmRun, setConfirmRun] = useState(false);
+  /** The step-by-step replay of a finished run, for a reader who wants the story
+   *  rather than the log. Opens over the plan rather than replacing it: it is a thing
+   *  you watch once, not a screen you navigate to. */
+  const [replaying, setReplaying] = useState(false);
 
   // Only one load may be in flight. Without this, React's development double-invoke of
   // effects fires two loads at once; both find no plan, both propose one, and the user
@@ -1428,6 +1520,22 @@ export function PlanReview({
             }>
               Run of plan v{run.plan_version}
             </PanelHeading>
+
+            {/* The replay is offered here, beside the report it retells, rather than
+                shown inline: the report is reference and the replay is a walkthrough,
+                and a reader wants one or the other. */}
+            {run.status === "succeeded" ? (
+              <div className="mt-3 flex flex-wrap items-center gap-3">
+                <Button variant="secondary" size="sm" onClick={() => setReplaying(true)}>
+                  <PlayCircle size={14} className="mr-1.5" aria-hidden />
+                  Watch what happened to your data
+                </Button>
+                <span className="text-[11.5px] text-faint">
+                  A step-by-step retelling of this run, in plain words.
+                </span>
+              </div>
+            ) : null}
+
             <div className="mt-3">
               <RunReport run={run} />
             </div>
@@ -1473,6 +1581,15 @@ export function PlanReview({
           Nothing is re-decided while it runs. The held-out rows are set aside before
           anything is measured or fitted.
         </p>
+      </Dialog>
+
+      <Dialog
+        open={replaying && !!run}
+        title="What happened to your data"
+        onClose={() => setReplaying(false)}
+        width="max-w-2xl"
+      >
+        {run ? <PreprocessingReplay key={run.id} runId={run.id} /> : null}
       </Dialog>
     </div>
   );

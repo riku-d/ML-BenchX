@@ -40,12 +40,15 @@ from app.plan import PreprocessingPlan
 from app.services.advisor import cache, gemini
 from app.services.advisor.arbitrate import Arbitration, arbitrate
 from app.services.advisor.payload import build_payload
+from app.services.advisor.problems import ProblemsAdvice, advise_problems
 from app.services.advisor.prompt import Proposal
 
 __all__ = [
     "advise_dataset",
+    "advise_problems",
     "AdvisorResult",
     "AdvisorError",
+    "ProblemsAdvice",
     "status",
     "build_payload",
 ]

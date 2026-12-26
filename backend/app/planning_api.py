@@ -52,7 +52,7 @@ from app.db import (
 )
 from app import config, progress
 from app.plan import ACTIONS_FOR_KIND
-from app.services import advisor, jobs, planning, results, training_job
+from app.services import advisor, jobs, planning, results, reuse, training_job
 from app.services.ingest import IngestError, IngestResult, read_upload
 from app.storage import StorageError, get_storage
 
@@ -534,13 +534,21 @@ def train_run(run_id: str, session: Session = Depends(get_session)) -> Any:
 
 
 class TrainingJobRequest(BaseModel):
-    """Which executor should run this job."""
+    """Whether to reuse a stored result, and which executor should run this job."""
 
     backend: str | None = Field(
         default=None,
         description=(
-            "'threads' to fit in this process, 'celery' to hand each family to a "
-            "worker. Omitted, the server's configured default is used."
+            "'celery', which hands each family to a worker process, and is the only "
+            "executor. Kept so that a client still asking for the removed in-process "
+            "'threads' executor is told so rather than quietly given this one."
+        ),
+    )
+    force: bool = Field(
+        default=False,
+        description=(
+            "Train even if this exact table has already been trained for this target "
+            "and task. Default false, which serves the stored leaderboard instead."
         ),
     )
 
@@ -568,7 +576,8 @@ def start_training_job(
     """
     run = _get_run(run_id, session)
     try:
-        job = training_job.dispatch(session, run, (request or TrainingJobRequest()).backend)
+        ask = request or TrainingJobRequest()
+        job = training_job.dispatch(session, run, ask.backend, force=ask.force)
     except jobs.JobError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     session.commit()
@@ -580,6 +589,43 @@ def _get_job(job_id: str, session: Session) -> TrainingJob:
     if job is None:
         raise HTTPException(status_code=404, detail=f"There is no training job {job_id!r}.")
     return job
+
+
+@router.get("/api/runs/{run_id}/reuse", summary="Has this experiment been run before?")
+def read_reuse(run_id: str, session: Session = Depends(get_session)) -> Any:
+    """Whether training this run would be answered from the database.
+
+    Asked before the user commits to training, so the button can say "show the stored
+    result" rather than "train six models" and nobody is surprised by a leaderboard that
+    appeared in 40 ms. ``available`` false is the ordinary case and carries a reason, so
+    a screen can explain *why* nothing is being reused rather than staying silent.
+    """
+    run = _get_run(run_id, session)
+    dataset = session.get(Dataset, run.dataset_id)
+
+    if dataset is None or not dataset.content_hash:
+        return {
+            "available": False,
+            "reason": (
+                "This dataset was uploaded before results could be reused, so it has no "
+                "content fingerprint. Training it once will give the next person one."
+            ),
+        }
+
+    cached = reuse.lookup(
+        session, dataset.content_hash, run.target, run.task, dataset.fingerprint_version
+    )
+    if cached is None:
+        return {
+            "available": False,
+            "reason": (
+                f"Nobody has trained this exact table to predict {run.target} yet. "
+                "The six families will be fitted, and the result kept so the next person "
+                "does not wait."
+            ),
+        }
+
+    return {"available": True, **reuse.describe(cached)}
 
 
 @router.get("/api/training-jobs/{job_id}", summary="One training job")

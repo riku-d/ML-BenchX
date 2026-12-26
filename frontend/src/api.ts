@@ -624,6 +624,26 @@ export type Leaderboard = {
   notes: string[];
   models: ModelRow[];
   explanation_method: string | null;
+  /**
+   * Present only when this leaderboard was served from a previous identical experiment
+   * instead of being fitted. Absent on a leaderboard that was actually trained, so
+   * `board.reuse` is the test for "were these numbers produced just now".
+   */
+  reuse?: {
+    reused: boolean;
+    cached_result_id: string;
+    source_run_id: string;
+    source_filename: string;
+    source_dataset_id: string;
+    first_trained_at: string | null;
+    best_family: string;
+    primary_metric: string;
+    primary_metric_value: number | null;
+    original_training_ms: number;
+    hits_before_this_one: number;
+    content_hash: string;
+    fingerprint_version: number;
+  };
 };
 
 /**
@@ -701,7 +721,15 @@ export type Run = {
   error: { type: string; message: string } | null;
   warnings: PlanWarning[];
   checks: RunChecks;
-  feature_schema: Record<string, unknown>;
+  /** The inference contract. Typed loosely except for the part the explanation screen
+   *  reads: `feature_sources` maps each output feature back to the column it came
+   *  from, which is what lets "department_CSE" be shown as part of "department". */
+  feature_schema: {
+    feature_sources?: Record<string, string | null>;
+    output_features?: string[];
+    n_features?: number;
+    [key: string]: unknown;
+  };
 };
 
 
@@ -863,12 +891,12 @@ export const api = {
   // leaderboard. About a second on the bundled sample, minutes on a large file, and
   // the caller shows a pending state throughout. It is unchanged and still supported.
   //
-  // `startTrainingJob` returns as soon as the work is under way and reports the six
-  // fits on a stream, which is what the plan screen uses — a job also survives a
-  // server restart and can run in worker processes. Measured on this machine, worker
-  // processes are *slower* than threads (broker overhead), so the job path is about
-  // visibility and durability rather than speed; see `concurrency` on the leaderboard,
-  // which reports the executor's own cost separately from the fitting.
+  // `startTrainingJob` returns as soon as the chord is queued and reports the six fits
+  // on a stream, which is what the plan screen uses. The fitting happens in Celery
+  // worker processes, so it survives a restart of the web server and does not compete
+  // with it for CPU — the reason the in-process executor was removed. The broker costs
+  // something, and that cost is reported rather than hidden: see `concurrency` on the
+  // leaderboard, which separates the executor's own overhead from the fitting.
 
   trainRun: (runId: string) =>
     request<Leaderboard>(`/api/runs/${runId}/train`, { method: "POST" }),
@@ -949,13 +977,14 @@ export const api = {
 
   downloadUrl: (id: string, what: string) => `/api/workspaces/${id}/download/${what}`,
 
-  /** Start training as a job. Returns as soon as the work is under way, not when the
-   *  leaderboard is ready. `backend` omitted uses the server's configured default. */
-  startTrainingJob: (runId: string, backend?: string) =>
+  /** Start training as a job. Returns as soon as the chord is queued, not when the
+   *  leaderboard is ready. There is one executor — the Celery workers — so there is
+   *  nothing to choose; `force` skips Stage 8's stored result and fits anyway. */
+  startTrainingJob: (runId: string, force = false) =>
     request<TrainingJob>(`/api/runs/${runId}/training-jobs`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ backend: backend ?? null }),
+      body: JSON.stringify({ force }),
     }),
 
   /** Whether the advisor is on, and what it has done. Safe to call at any time. */
@@ -971,7 +1000,149 @@ export const api = {
 
   listTrainingJobs: (runId: string) =>
     request<{ run_id: string; jobs: TrainingJob[] }>(`/api/runs/${runId}/training-jobs`),
+
+  /** The questions this dataset could answer, best-fitting first. Measured from the
+   *  file, then reworded by the advisor where one is available. */
+  problems: (datasetId: string, limit = 8) =>
+    request<ProblemList>(`/api/datasets/${datasetId}/problems?limit=${limit}`),
+
+  /** Whether training this run would be served from a previous identical experiment.
+   *  Asked before the user commits, so the button can say what it will actually do. */
+  reuseStatus: (runId: string) => request<ReuseStatus>(`/api/runs/${runId}/reuse`),
+
+  /** The run's own execution log, step by step. What the replay is built from — so the
+   *  replay can only ever show things that actually happened. */
+  readLog: (runId: string) => request<LogRecord[]>(`/api/runs/${runId}/artifacts/log`),
 };
+
+// ---------------------------------------------------------------------------------
+// Stage 2 — the questions this dataset could answer
+// ---------------------------------------------------------------------------------
+
+/**
+ * One prediction problem the file supports.
+ *
+ * `provenance` says where the *wording* came from, never whether the problem is real:
+ * a problem is only on this list because the server measured that the file supports it.
+ * So `measured` is not a lesser option, it is a plainer one.
+ */
+export interface Problem {
+  id: string;
+  target: string;
+  /** What the planner is given. */
+  task: "classification" | "regression";
+  kind: "binary_classification" | "multiclass_classification" | "regression";
+  title: string;
+  /** Why this column can be a target at all. Always present. */
+  reason: string;
+  /** What the answer would be good for. Only the advisor can say this, so it is often
+   *  empty — render it conditionally, never with a placeholder. */
+  usefulness: string;
+  /** True and unwelcome things: blanks, lopsided classes, too many classes. */
+  caveats: string[];
+  /** Orders the list. Never shown as a percentage: it is not an accuracy. */
+  fit: number;
+  n_unique: number;
+  missing_rate: number;
+  balance: TargetBalance | null;
+  provenance: "measured" | "advisor";
+}
+
+/**
+ * How lopsided a classification target is.
+ *
+ * Distinct from `ClassBalance` on purpose: that one describes the health report's view
+ * and has no class count, and widening it would change a type four other screens read.
+ */
+export interface TargetBalance {
+  ratio: number;
+  imbalanced: boolean;
+  threshold: number;
+  n_classes: number;
+  classes: { value: string; count: number; share: number }[];
+  summary?: string;
+}
+
+/** A column that cannot be a target, and the reason. Part of the answer, not an
+ *  omission: a reader looking for a missing column is owed the reason. */
+export interface NotPredictable {
+  column: string;
+  reason: string;
+}
+
+export interface ProblemList {
+  problems: Problem[];
+  not_predictable: NotPredictable[];
+  imbalance_threshold: number;
+  max_classes: number;
+  advisor: {
+    used: boolean;
+    reason: string;
+    /** One line on what the dataset appears to be about. Empty without an advisor. */
+    subject: string;
+    decisions: { target: string; adopted: boolean; why: string; title?: string }[];
+    latency_ms: number;
+    model: string;
+  } | null;
+}
+
+// ---------------------------------------------------------------------------------
+// Stage 8 — whether this experiment has already been run
+// ---------------------------------------------------------------------------------
+
+/**
+ * Whether training this run would be answered from the database.
+ *
+ * `available` false is the ordinary case and always carries a `reason`, so the screen
+ * can explain why nothing is being reused rather than saying nothing.
+ */
+export interface ReuseStatus {
+  available: boolean;
+  reason?: string;
+  reused?: boolean;
+  cached_result_id?: string;
+  source_run_id?: string;
+  source_filename?: string;
+  source_dataset_id?: string;
+  first_trained_at?: string | null;
+  best_family?: string;
+  primary_metric?: string;
+  primary_metric_value?: number | null;
+  original_training_ms?: number;
+  hits_before_this_one?: number;
+  content_hash?: string;
+}
+
+// ---------------------------------------------------------------------------------
+// Stage 5 — the execution log, which is what the replay is built from
+// ---------------------------------------------------------------------------------
+
+/**
+ * One step a run took, exactly as it was recorded while it happened.
+ *
+ * This is the `log.json` artifact, not a summary of it. Every sentence in `reason` is
+ * the server's own, derived from the user's data; the replay renders them verbatim and
+ * never rewrites or shortens one. `before` and `after` are loosely typed on purpose —
+ * each stage records what is meaningful for that stage, and a union of eight shapes
+ * would be a type that every reader had to narrow before it told them anything.
+ */
+export interface LogRecord {
+  run_id: string;
+  seq: number;
+  /** `prepare` | `split` | `columns` | `fit` | `checks` | `verify` */
+  stage: string;
+  step: string;
+  /** Empty or null for a step that is not about one column. */
+  column: string | null;
+  action: string;
+  params: Record<string, unknown>;
+  /** The server's own sentence. Rendered as written. */
+  reason: string;
+  before: Record<string, unknown>;
+  after: Record<string, unknown>;
+  severity: "info" | "warn" | "danger";
+  overridden: boolean;
+}
 
 // ---------------------------------------------------------------------------------
 // Watching a run happen
@@ -1044,7 +1215,9 @@ export type TrainingJob = {
   id: string;
   run_id: string;
   status: "queued" | "running" | "succeeded" | "failed";
-  /** Which executor ran it — recorded, not inferred from configuration. */
+  /** What actually ran it, recorded rather than inferred: `celery` when the six
+   *  families were fitted on the workers, `cache` when a stored experiment answered
+   *  it and nothing was fitted. */
   backend: string;
   dispatch_id: string | null;
   created_at: string | null;
@@ -1062,7 +1235,12 @@ export type TrainPhase =
   | "score"
   | "baseline"
   | "assemble"
-  | "explain";
+  | "explain"
+  /** Stage 8: this job served a stored experiment and fitted nothing. A phase of its
+   *  own rather than a kind of `assemble`, because it is the one phase that reports
+   *  work *not* happening — a reader asking why a job finished in 40 ms should find a
+   *  line that says so. Mirrors `jobs.TRAIN_PHASES`. */
+  | "reuse";
 
 /**
  * One thing that happened during a training job.

@@ -354,8 +354,32 @@ export function TrainingTheatre({
   const workers = (opening?.evidence as Record<string, unknown> | undefined)?.workers as
     | number
     | undefined;
-  const backend = job?.backend ?? "threads";
+  // Only two values reach here: "celery", when the families were fitted on the
+  // workers, and "cache", when a stored experiment answered the job. The fallback is
+  // the fitting one because a job with no row yet is a job about to be queued.
+  const backend = job?.backend ?? "celery";
   const concurrency = board?.concurrency;
+
+  // A job served from a stored experiment fitted nothing, so there are no lanes to
+  // draw and the concurrency figures on the board describe the *original* run rather
+  // than this one. Drawing the usual view would report "0 families fitted on cache" and
+  // attribute someone else's parallelism to a job that did a database lookup.
+  if (backend === "cache") {
+    const reuse = events.find((event) => event.phase === "reuse");
+    return (
+      <div className="panel p-4">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+          <p className="text-[12px] text-muted" aria-live="polite">
+            {reuse?.fact ?? terminal?.fact ?? "Looking for a stored result…"}
+          </p>
+          <Badge tone="info">reused</Badge>
+        </div>
+        {terminal ? (
+          <p className="mt-2 text-[11.5px] text-faint">{terminal.fact}</p>
+        ) : null}
+      </div>
+    );
+  }
 
   return (
     <div className="panel space-y-3.5 p-4">
@@ -365,8 +389,8 @@ export function TrainingTheatre({
           {terminal ? (
             concurrency ? (
               <>
-                {lanes.length} families fitted on <strong className="text-text">{backend}</strong>,
-                up to{" "}
+                {lanes.length} families fitted in{" "}
+                <strong className="text-text">separate worker processes</strong>, up to{" "}
                 <strong className="text-text">{concurrency.max_observed_overlap}</strong> at
                 the same moment — measured from their own spans, not assumed from the{" "}
                 {concurrency.workers} workers configured.
@@ -383,7 +407,9 @@ export function TrainingTheatre({
           )}
         </p>
         {job ? (
-          <Badge tone={terminal?.state === "failed" ? "warn" : "neutral"}>{backend}</Badge>
+          <Badge tone={terminal?.state === "failed" ? "warn" : "neutral"}>
+            {backend === "celery" ? "workers" : backend}
+          </Badge>
         ) : null}
       </div>
 
@@ -431,8 +457,9 @@ export function TrainingTheatre({
             {concurrency.overhead_ms > 0 ? (
               <>
                 {" "}
-                The {backend} executor itself added {seconds(concurrency.overhead_ms)} on top,
-                which is not fitting and is not counted as a speedup.
+                Handing the work to the workers and collecting it back added{" "}
+                {seconds(concurrency.overhead_ms)} on top, which is not fitting and is
+                not counted as a speedup.
               </>
             ) : null}
           </p>

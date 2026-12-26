@@ -1,18 +1,23 @@
-"""Training as a job, by either executor.
+"""Training as a job on the Celery workers.
 
-The claim this file exists to check is not "Celery works". It is that **which executor
-ran a job cannot be read off its results** — same leaderboard, same scores, same
-artifacts, same events in the same shape — because the moment those two paths diverge,
-one of them is lying about the other's work.
+There used to be two executors and this file's central claim was that you could not
+tell them apart from their results. One of them is gone: training is Celery's alone now
+that the application is multi-user, because the in-process path put six fits inside the
+process answering HTTP. What survives is everything that was never about the choice —
+that a job is a resource you can watch, replay and list, that every family is named
+whatever became of it, and that the events arrive in a shape the interface can read.
 
-What is actually different between them is the cost, and that is measured in the report
-rather than asserted here: see `concurrency` in `models.json`, which carries the window
-the fits occupied, the executor's own overhead, and the overlap it achieved.
+Celery runs eagerly throughout the suite (see the autouse fixture in ``conftest.py``):
+the tasks execute in-process, synchronously. That exercises the task graph, the chord's
+shape and the arguments, and does **not** exercise a broker. The real thing was run
+against worker processes by hand; this is the part that can live in a suite with
+nothing installed.
 
-Celery runs eagerly in these tests — the tasks execute in-process, synchronously. That
-exercises the task graph, the chord's shape and the arguments, and does **not** exercise
-a broker. The real thing was run against worker processes by hand; this is the part that
-can live in a suite with nothing installed.
+Every job started here passes ``force``, which switches off Stage 8's reuse. These tests
+share one run, so the first of them to train would fill the cache and every later one
+would be answered from it — and a test that asserts something about training would then
+be asserting it about a database lookup. Reuse has its own file, ``test_reuse.py``,
+where it is the subject rather than an interference.
 """
 
 from __future__ import annotations
@@ -70,67 +75,49 @@ def stream(client, job_id: str, after: int = 0) -> list[dict]:
     return [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: ")]
 
 
-@pytest.fixture
-def eager_celery(monkeypatch):
-    """Run the chord in this process, synchronously."""
-    from app.celery_app import celery
-
-    monkeypatch.setattr(celery.conf, "task_always_eager", True, raising=False)
-    monkeypatch.setattr(celery.conf, "task_eager_propagates", True, raising=False)
-    return celery
-
-
 # --------------------------------------------------------------------------------------
 # The claim
 # --------------------------------------------------------------------------------------
 
 
-def test_both_executors_produce_the_same_leaderboard(client, run, eager_celery) -> None:
-    """The scores must not depend on where the fitting happened.
+def test_every_family_is_fitted_and_scored(client, run) -> None:
+    """Six families in, six rows out, each with a number or a reason it has none."""
+    job = client.post(
+        f"/api/runs/{run['id']}/training-jobs", json={"force": True}
+    ).json()
+    assert wait_for(client, job["id"])["status"] == "succeeded"
 
-    Run against real workers as well as eagerly, this held exactly: six families, the
-    same six numbers to four decimal places, from three processes and from three
-    threads.
-    """
-    scores = {}
-    for backend in ("threads", "celery"):
-        job = client.post(
-            f"/api/runs/{run['id']}/training-jobs", json={"backend": backend}
-        ).json()
-        assert wait_for(client, job["id"])["status"] == "succeeded"
-        models = client.get(f"/api/runs/{run['id']}/models").json()
-        scores[backend] = {
-            row["family"]: row["primary_metric_value"]
-            for row in models["models"]
-            if row["status"] == "succeeded"
-        }
-        assert models["concurrency"]["executor"] == backend
+    models = client.get(f"/api/runs/{run['id']}/models").json()
+    assert {row["family"] for row in models["models"]} == set(training.FAMILIES)
+    assert models["concurrency"]["executor"] == "celery"
 
-    assert scores["threads"] == scores["celery"]
-    assert len(scores["threads"]) >= 1
+    scored = {
+        row["family"]: row["primary_metric_value"]
+        for row in models["models"]
+        if row["status"] == "succeeded"
+    }
+    assert len(scored) >= 1
+    assert all(value is not None for value in scored.values())
 
 
-def test_a_job_narrates_itself_the_same_way_either_side(client, run, eager_celery) -> None:
-    phases_by_backend = {}
-    for backend in ("threads", "celery"):
-        job = client.post(
-            f"/api/runs/{run['id']}/training-jobs", json={"backend": backend}
-        ).json()
-        wait_for(client, job["id"])
-        events = stream(client, job["id"])
-        phases_by_backend[backend] = {event["phase"] for event in events}
-        assert {event["scope"] for event in events} == {"train"}
-        assert {event["phase"] for event in events} <= jobs.TRAIN_PHASES
-        # Every family is named, whatever became of it.
-        named = {e["subject"] for e in events if e["phase"] == "score"}
-        assert named == set(training.FAMILIES)
-        assert events[-1]["phase"] == "job"
-        assert events[-1]["state"] in {"finished", "failed"}
+def test_a_job_narrates_itself(client, run) -> None:
+    job = client.post(
+        f"/api/runs/{run['id']}/training-jobs", json={"force": True}
+    ).json()
+    wait_for(client, job["id"])
+    events = stream(client, job["id"])
 
-    # The thread path says "started"; the Celery path says "queued" — the one honest
-    # difference, because only one of them has a queue.
-    shared = phases_by_backend["threads"] & phases_by_backend["celery"]
-    assert {"fit", "score", "assemble", "baseline", "job"} <= shared
+    phases = {event["phase"] for event in events}
+    assert {event["scope"] for event in events} == {"train"}
+    assert phases <= jobs.TRAIN_PHASES
+    # The queue is named, because there is one.
+    assert "queued" in phases
+    assert {"fit", "score", "assemble", "baseline", "job"} <= phases
+    # Every family is named, whatever became of it.
+    named = {e["subject"] for e in events if e["phase"] == "score"}
+    assert named == set(training.FAMILIES)
+    assert events[-1]["phase"] == "job"
+    assert events[-1]["state"] in {"finished", "failed"}
 
 
 # --------------------------------------------------------------------------------------
@@ -138,19 +125,27 @@ def test_a_job_narrates_itself_the_same_way_either_side(client, run, eager_celer
 # --------------------------------------------------------------------------------------
 
 
-def test_a_job_is_watchable_before_it_is_finished(client, run) -> None:
-    """The POST returns while the work is still going — that is the point of a job."""
+def test_the_post_hands_back_a_job_to_watch(client, run) -> None:
+    """The POST's answer is a job resource, not a leaderboard — that is the point.
+
+    Against real workers this returns while the six fits are still going, which is what
+    lets the interface open the stream and show them arriving. Eagerly it cannot: the
+    chord completes inside the dispatch call, so the status here is already terminal.
+    What is still worth asserting, and is the same either way, is that the POST names a
+    job, says which executor has it, and that the job can be fetched and streamed.
+    """
     job = client.post(
-        f"/api/runs/{run['id']}/training-jobs", json={"backend": "threads"}
+        f"/api/runs/{run['id']}/training-jobs", json={"force": True}
     ).json()
-    assert job["status"] in {"queued", "running"}
-    assert job["backend"] == "threads"
+    assert job["backend"] == "celery"
+    assert job["id"]
     assert client.get(f"/api/training-jobs/{job['id']}").status_code == 200
+    assert client.get(f"/api/training-jobs/{job['id']}/stream").status_code == 200
     wait_for(client, job["id"])
 
 
 def test_a_finished_job_replays_and_closes(client, run) -> None:
-    job = client.post(f"/api/runs/{run['id']}/training-jobs", json={"backend": "threads"}).json()
+    job = client.post(f"/api/runs/{run['id']}/training-jobs", json={"force": True}).json()
     wait_for(client, job["id"])
     first = stream(client, job["id"])
     assert first == stream(client, job["id"])
@@ -162,7 +157,7 @@ def test_a_jobs_duration_is_a_duration(client, run) -> None:
     """Guarding a real bug: SQLite hands timestamps back naive, and Python reads a naive
     datetime as local time. The first measured job reported 19,800,330 ms — five and a
     half hours, this machine's offset from UTC."""
-    job = client.post(f"/api/runs/{run['id']}/training-jobs", json={"backend": "threads"}).json()
+    job = client.post(f"/api/runs/{run['id']}/training-jobs", json={"force": True}).json()
     finished = wait_for(client, job["id"])
     assert 0 < finished["duration_ms"] < 300_000, finished
     assert finished["started_at"].endswith("+00:00")
@@ -171,7 +166,7 @@ def test_a_jobs_duration_is_a_duration(client, run) -> None:
 def test_jobs_are_listed_for_their_run(client, run) -> None:
     for _ in range(2):
         job = client.post(
-            f"/api/runs/{run['id']}/training-jobs", json={"backend": "threads"}
+            f"/api/runs/{run['id']}/training-jobs", json={"force": True}
         ).json()
         wait_for(client, job["id"])
     listed = client.get(f"/api/runs/{run['id']}/training-jobs").json()
@@ -191,10 +186,83 @@ def test_an_unfinished_run_cannot_be_trained(client) -> None:
 
 def test_an_unknown_backend_is_refused(client, run) -> None:
     response = client.post(
-        f"/api/runs/{run['id']}/training-jobs", json={"backend": "magic"}
+        f"/api/runs/{run['id']}/training-jobs", json={"force": True, "backend": "magic"}
     )
     assert response.status_code == 400
     assert "magic" in response.json()["message"]
+
+
+def test_the_removed_thread_executor_is_refused_by_name(client, run) -> None:
+    """A client still asking for 'threads' is told it is gone, not quietly given Celery.
+
+    Silently honouring it would be the worse failure: the caller would believe the work
+    was happening in-process, and the one observable difference — that it no longer
+    is — is exactly what they were asking about.
+    """
+    response = client.post(
+        f"/api/runs/{run['id']}/training-jobs", json={"force": True, "backend": "threads"}
+    )
+    assert response.status_code == 400
+    message = response.json()["message"]
+    assert "threads" in message and "celery" in message.lower()
+
+
+def test_a_dead_queue_is_translated_at_the_boundary() -> None:
+    """Every shape of "the queue is not there" becomes one type.
+
+    This is not tidiness. A dead broker raises Kombu's `OperationalError`, but a dead
+    *result store* — which a chord touches first, because it must save its group before
+    publishing anything — surfaces as a bare `RuntimeError`. Measured against a stopped
+    Redis, that was the one that actually fired, after 19.2 seconds of reconnects.
+    Catching `RuntimeError` at the call site would swallow real bugs, so the translation
+    happens here instead.
+    """
+    from kombu.exceptions import OperationalError
+
+    from app import tasks
+
+    for raised in (
+        OperationalError("broker is down"),
+        RuntimeError("Retry limit exceeded while trying to reconnect to the Celery "
+                     "result store backend."),
+        OSError("connection refused"),
+    ):
+        def explode(*_a, **_k):
+            raise raised
+
+        original = tasks.chord
+        tasks.chord = explode
+        try:
+            with pytest.raises(tasks.QueueUnavailable):
+                tasks.dispatch_chord("job", "run")
+        finally:
+            tasks.chord = original
+
+
+def test_an_unreachable_queue_is_reported_not_hung_on(client, run, monkeypatch) -> None:
+    """With no in-process fallback left, a dead queue must fail loudly and quickly.
+
+    The job is marked failed rather than left open, because a queue that is down will
+    not come up because a row is waiting for it, and this codebase has already been
+    bitten once by a job that read "running" for ever.
+    """
+    from app import tasks
+
+    def refuse(*_args, **_kwargs):
+        raise tasks.QueueUnavailable("nothing is listening")
+
+    monkeypatch.setattr(tasks, "dispatch_chord", refuse)
+
+    response = client.post(
+        f"/api/runs/{run['id']}/training-jobs", json={"force": True}
+    )
+    assert response.status_code == 400
+    assert "queue could not be reached" in response.json()["message"]
+
+    # And the job it opened is closed, not abandoned mid-flight.
+    listed = client.get(f"/api/runs/{run['id']}/training-jobs").json()["jobs"]
+    assert listed[0]["status"] == "failed"
+    assert "queue could not be reached" in listed[0]["error"]["message"]
 
 
 # --------------------------------------------------------------------------------------
@@ -224,7 +292,7 @@ def test_a_scratch_key_cannot_be_talked_into_a_path() -> None:
 
 def test_a_job_leaves_no_estimators_behind(client, run) -> None:
     """Six pickled forests per job is not a rounding error."""
-    job = client.post(f"/api/runs/{run['id']}/training-jobs", json={"backend": "threads"}).json()
+    job = client.post(f"/api/runs/{run['id']}/training-jobs", json={"force": True}).json()
     wait_for(client, job["id"])
 
     storage = get_storage()
@@ -246,7 +314,7 @@ def test_sequence_numbers_survive_concurrent_writers(client, run) -> None:
     than a silent overwrite; `jobs.record` retries against it. This asserts the outcome:
     a gapless run of numbers, one per event.
     """
-    job = client.post(f"/api/runs/{run['id']}/training-jobs", json={"backend": "threads"}).json()
+    job = client.post(f"/api/runs/{run['id']}/training-jobs", json={"force": True}).json()
     wait_for(client, job["id"])
     events = stream(client, job["id"])
     assert [e["seq"] for e in events] == list(range(1, len(events) + 1))
@@ -255,7 +323,7 @@ def test_sequence_numbers_survive_concurrent_writers(client, run) -> None:
 def test_events_outlive_the_process_that_wrote_them(client, run) -> None:
     """The reason these are a table and not a memory buffer: another process has to see
     them. A fresh session standing in for one."""
-    job = client.post(f"/api/runs/{run['id']}/training-jobs", json={"backend": "threads"}).json()
+    job = client.post(f"/api/runs/{run['id']}/training-jobs", json={"force": True}).json()
     wait_for(client, job["id"])
 
     session = SessionLocal()
@@ -282,7 +350,7 @@ def test_a_part_that_fails_does_not_sink_the_job(client, run, monkeypatch) -> No
         return real(family, *args, **kwargs)
 
     monkeypatch.setattr(module.training, "train_one", explode)
-    job = client.post(f"/api/runs/{run['id']}/training-jobs", json={"backend": "threads"}).json()
+    job = client.post(f"/api/runs/{run['id']}/training-jobs", json={"force": True}).json()
     assert wait_for(client, job["id"])["status"] == "succeeded"
 
     models = client.get(f"/api/runs/{run['id']}/models").json()
@@ -301,7 +369,7 @@ def test_a_part_that_fails_does_not_sink_the_job(client, run, monkeypatch) -> No
 def test_the_report_separates_fitting_from_the_executors_own_cost(client, run) -> None:
     """A speedup computed against the whole job reads as a claim parallelism made things
     worse. Measured under Celery: 150ms of fitting, 3.8s in the broker, ratio 0.07."""
-    job = client.post(f"/api/runs/{run['id']}/training-jobs", json={"backend": "threads"}).json()
+    job = client.post(f"/api/runs/{run['id']}/training-jobs", json={"force": True}).json()
     wait_for(client, job["id"])
     concurrency = client.get(f"/api/runs/{run['id']}/models").json()["concurrency"]
 

@@ -1,34 +1,38 @@
-"""Running one training job, by either executor.
+"""Running one training job on the Celery workers.
 
-The work is the same whoever does it: fit six families, score them on the held-out
-fold, rank them, explain the winner, store the two artifacts. What changes between the
-thread path and the Celery path is only *where* each fit happens — and because the
-pieces below are written once and called from both, that is all that changes. There is
-no second leaderboard implementation to drift from the first.
+Fit six families, score them on the held-out fold, rank them, explain the winner, store
+the two artifacts. Each family is fitted in a worker process of its own, so a long fit
+holds a worker rather than the web server, and six concurrent users queue against the
+pool instead of competing for one process's CPU.
+
+There used to be a second, in-process executor that fitted the families in a thread
+pool. It was removed when the application became multi-user. It was never wrong, but it
+put the work in the process answering HTTP: one person training a large table made the
+API unresponsive for everyone, an unbounded number of pools could be created at once,
+and a restart killed every job in flight with no record of where it had got to. None of
+those is acceptable once more than one person is using the thing. Running the fits
+somewhere the request cannot block, and that survives a redeploy, is the whole reason a
+broker is here.
 
 Each fit reads the folds back from the run's own stored artifacts rather than being
-handed them. Under Celery that is necessary: a worker shares no memory with whoever
-dispatched it, and the alternative is putting two dataframes through a message broker.
-The thread path pays six parquet reads it did not strictly need, which measured in the
-tens of milliseconds and buys one code path instead of two.
+handed them, because a worker shares no memory with whoever dispatched it and the
+alternative is putting two dataframes through a message broker.
 """
 
 from __future__ import annotations
 
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
-from app.config import SEED, TRAINING_BACKEND, TRAINING_CONCURRENCY
-from app.db import Run, SessionLocal, TrainingJob
-from app.services import jobs, results, training
+from app.config import SEED, TRAINING_CONCURRENCY
+from app.db import CachedResult, Dataset, Run, SessionLocal, TrainingJob
+from app.services import jobs, results, reuse, training
 from app.services.families import label as family_label
 
-__all__ = ["dispatch", "fit_part", "finish_job", "run_with_threads"]
+__all__ = ["dispatch", "fit_part", "finish_job", "serve_from_cache"]
 
 
 def _labels(run_id: str) -> dict[str, str]:
@@ -303,56 +307,84 @@ def finish_job(job_id: str, run_id: str, parts: list[dict[str, Any]]) -> dict[st
 
 
 # --------------------------------------------------------------------------------------
-# The two executors
+# Closing a job without fitting
 # --------------------------------------------------------------------------------------
 
 
-def run_with_threads(job_id: str, run_id: str) -> None:
-    """Fit the six families here, in a pool, and finish the job.
+def serve_from_cache(session: Session, run: Run, cached: CachedResult) -> TrainingJob:
+    """Close a job immediately with a stored experiment's results.
 
-    The in-process path, and the default. It needs no broker, no worker and nothing
-    installed, which is why it is the one the application falls back to and why it is
-    kept exactly as capable as the other: same events, same artifacts, same leaderboard.
+    A job row is opened even though nothing is fitted, and that is on purpose. The
+    browser asked to train and is given something to watch; if a hit returned no job,
+    every caller would need a second code path for "there is nothing to watch" and the
+    screen would have no way to say why. So the job exists, it succeeds in milliseconds,
+    and its narration carries one `reuse` event explaining what was skipped and whose
+    experiment is being served.
+
+    The elapsed time recorded is this job's own — the few milliseconds spent on the
+    lookup and the copy — not the original's. How long the first one took is reported
+    separately as `original_training_ms`, because conflating the two would make a
+    leaderboard that was served in 40 ms claim it had been fitted in four minutes.
     """
-    session = SessionLocal()
-    try:
-        job = session.get(TrainingJob, job_id)
-        if job is None:
-            return
-        jobs.mark_running(session, job)
-        jobs.record(session, job_id, jobs.event(
-            phase="job", subject=job_id, state="started",
-            fact=(
-                f"Training {len(training.FAMILIES)} families, up to "
-                f"{TRAINING_CONCURRENCY} at a time, in this process."
-            ),
-            evidence={
-                "job_id": job_id,
-                "families": list(training.FAMILIES),
-                "labels": _labels(run_id),
-                "workers": TRAINING_CONCURRENCY,
-                "backend": "threads",
-            },
-        ))
-        session.commit()
-    finally:
-        session.close()
+    started = time.time()
+    job = jobs.create_job(session, run, "cache")
+    job_id = job.id
+    jobs.mark_running(session, job)
+    session.commit()
 
-    with ThreadPoolExecutor(
-        max_workers=TRAINING_CONCURRENCY, thread_name_prefix="train"
-    ) as pool:
-        parts = list(pool.map(lambda f: fit_part(job_id, run_id, f), training.FAMILIES))
+    payload = reuse.serve(session, run, cached)
+    detail = reuse.describe(cached)
+    session.commit()
 
-    finish_job(job_id, run_id, parts)
+    saved = max(cached.training_ms, 0)
+    jobs.record(session, job_id, jobs.event(
+        phase="reuse", subject=cached.id, state="finished",
+        fact=(
+            f"This exact table has been trained on {run.target} before, so none of the "
+            f"{len(training.FAMILIES)} families was fitted again. "
+            f"{family_label(cached.best_family, 'classification' if training.is_classification(run.task) else 'regression')} "
+            f"won then and is the winner shown now"
+            + (f", saving {saved:,} ms of fitting." if saved else ".")
+        ),
+        evidence=jobs._json_safe(detail),
+    ))
+    session.commit()
+
+    duration_ms = max(int((time.time() - started) * 1000), 1)
+    job = session.get(TrainingJob, job_id)
+    jobs.mark_finished(session, job, duration_ms)
+    jobs.record(session, job_id, jobs.event(
+        phase="job", subject=job_id, state="finished",
+        fact=(
+            f"Served a stored leaderboard in {duration_ms:,} ms. Nothing was trained."
+        ),
+        evidence={"job_id": job_id, "duration_ms": duration_ms, "reuse": detail},
+    ))
+    session.commit()
+    session.expire_all()
+    return session.get(TrainingJob, job_id) or job
 
 
-def dispatch(session: Session, run: Run, backend: str | None = None) -> TrainingJob:
-    """Open a job for this run and set it going.
+def dispatch(
+    session: Session,
+    run: Run,
+    backend: str | None = None,
+    force: bool = False,
+) -> TrainingJob:
+    """Open a job for this run and hand it to the workers.
 
-    Returns as soon as the work is *under way*, not when it is done — under either
-    executor. The thread path gets a thread of its own rather than running inline,
-    because the alternative is a request held open for the length of the job and a
-    client that cannot watch its own job until after it has finished.
+    Returns as soon as the chord is *queued*, not when it is done: the request is over
+    in milliseconds and the client watches the job's own event stream from there.
+
+    Before the workers are involved, the stored experiments are checked: if this exact
+    table has already been trained for this exact target and task, the job is closed
+    with those results instead. ``force=True`` skips that check and trains anyway, which
+    is the escape hatch for someone who does not believe the cached answer — the point
+    of reuse is to save time, not to make a result unrepeatable.
+
+    ``backend`` is still accepted so that a client asking for an executor that no longer
+    exists is told so, rather than silently given a different one. ``"celery"`` is the
+    only answer.
     """
     if run.status != "succeeded":
         raise jobs.JobError(
@@ -360,9 +392,30 @@ def dispatch(session: Session, run: Run, backend: str | None = None) -> Training
             "train on."
         )
 
-    chosen = (backend or TRAINING_BACKEND).lower()
-    if chosen not in {"threads", "celery"}:
+    # The request is validated before the cache is consulted, not after. A nonsense
+    # executor is a nonsense request whether or not the answer happens to be stored,
+    # and letting a cache hit absolve it would mean the same call was rejected on a cold
+    # database and accepted on a warm one.
+    chosen = (backend or "celery").lower()
+    if chosen == "threads":
+        raise jobs.JobError(
+            "The in-process 'threads' executor was removed. Training runs on the Celery "
+            "workers; omit the backend or ask for 'celery'."
+        )
+    if chosen != "celery":
         raise jobs.JobError(f"{chosen!r} is not a training backend.")
+
+    if not force:
+        dataset = session.get(Dataset, run.dataset_id)
+        cached = reuse.lookup(
+            session,
+            dataset.content_hash if dataset else None,
+            run.target,
+            run.task,
+            dataset.fingerprint_version if dataset else 0,
+        )
+        if cached is not None:
+            return serve_from_cache(session, run, cached)
 
     job = jobs.create_job(session, run, chosen)
     job_id, run_id = job.id, run.id
@@ -375,49 +428,59 @@ def dispatch(session: Session, run: Run, backend: str | None = None) -> Training
     # A fast broker makes the window small, not absent.
     session.commit()
 
-    if chosen == "celery":
-        from app.tasks import dispatch_chord
+    from app.tasks import QueueUnavailable, dispatch_chord
 
-        # Everything this request has to say about the job is said *before* the work is
-        # handed over, and nothing about its state is written afterwards. The first
-        # version marked the job running after dispatching, which is a write racing six
-        # workers for the same row: run eagerly, where the whole chord completes inside
-        # the dispatch call, it overwrote a job the callback had already marked
-        # succeeded, and left it reading "running" for ever. A real broker makes that
-        # window small rather than absent — the workers are the authority on a job's
-        # state from the moment they are told about it.
-        jobs.mark_running(session, job)
-        jobs.record(session, job_id, jobs.event(
-            phase="queued", subject=job_id, state="started",
-            fact=(
-                f"Queued {len(training.FAMILIES)} families for the workers. Each one is "
-                "fitted in its own process."
-            ),
-            evidence={
-                "job_id": job_id,
-                "families": list(training.FAMILIES),
-                "labels": _labels(run.id),
-                "workers": TRAINING_CONCURRENCY,
-                "backend": "celery",
-            },
-        ))
-        session.commit()
+    # Everything this request has to say about the job is said *before* the work is
+    # handed over, and nothing about its state is written afterwards. The first
+    # version marked the job running after dispatching, which is a write racing six
+    # workers for the same row: run eagerly, where the whole chord completes inside
+    # the dispatch call, it overwrote a job the callback had already marked
+    # succeeded, and left it reading "running" for ever. A real broker makes that
+    # window small rather than absent — the workers are the authority on a job's
+    # state from the moment they are told about it.
+    jobs.mark_running(session, job)
+    jobs.record(session, job_id, jobs.event(
+        phase="queued", subject=job_id, state="started",
+        fact=(
+            f"Queued {len(training.FAMILIES)} families for the workers. Each one is "
+            "fitted in its own process."
+        ),
+        evidence={
+            "job_id": job_id,
+            "families": list(training.FAMILIES),
+            "labels": _labels(run.id),
+            "workers": TRAINING_CONCURRENCY,
+            "backend": "celery",
+        },
+    ))
+    session.commit()
 
+    # An unreachable queue is now the difference between training and not training at
+    # all, so it is caught here and reported as what it is rather than surfacing as a
+    # 500. The job is marked failed rather than left open: a queue that is down will not
+    # come up because a row is waiting for it, and a job stuck on "running" for ever is
+    # a state this codebase has already been bitten by once.
+    try:
         dispatch_id = dispatch_chord(job_id, run_id)
-
-        # Column-scoped, so it cannot carry a stale status back over whatever the
-        # workers have written since.
-        session.execute(
-            update(TrainingJob)
-            .where(TrainingJob.id == job_id)
-            .values(dispatch_id=dispatch_id)
+    except QueueUnavailable as exc:
+        unreachable = jobs.JobError(
+            "The training queue could not be reached, so this job was not started. "
+            "Check that the broker is running and that MLBENCHX_BROKER_URL points at "
+            "it."
         )
+        # `mark_failed` stores the message it is given, not the driver's, because the
+        # driver's names a host and a port and this field is served to the browser.
+        jobs.mark_failed(session, job, unreachable)
         session.commit()
-        session.expire_all()
-        return session.get(TrainingJob, job_id) or job
+        raise unreachable from exc
 
-    threading.Thread(
-        target=run_with_threads, args=(job_id, run_id),
-        name=f"train-{job_id[:8]}", daemon=True,
-    ).start()
-    return job
+    # Column-scoped, so it cannot carry a stale status back over whatever the
+    # workers have written since.
+    session.execute(
+        update(TrainingJob)
+        .where(TrainingJob.id == job_id)
+        .values(dispatch_id=dispatch_id)
+    )
+    session.commit()
+    session.expire_all()
+    return session.get(TrainingJob, job_id) or job

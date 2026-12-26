@@ -123,7 +123,6 @@ __all__ = [
     "PROGRESS_STREAM_TIMEOUT_SECONDS",
     "PROGRESS_POLL_SECONDS",
     "PROGRESS_HEARTBEAT_SECONDS",
-    "TRAINING_BACKEND",
     "TRAINING_CONCURRENCY",
     "BROKER_URL",
     "RESULT_BACKEND",
@@ -541,26 +540,25 @@ PROGRESS_HEARTBEAT_SECONDS = _int("PROGRESS_HEARTBEAT_SECONDS", 15)
 # Training execution
 # --------------------------------------------------------------------------------------
 
-#: Which executor fits the six families. ``threads`` keeps everything in this process —
-#: no broker, no worker, nothing to run — and is the default because the app must work
-#: on a machine with nothing installed. ``celery`` hands each family to a worker.
-TRAINING_BACKEND = _str("TRAINING_BACKEND", "threads")
-
-#: How many families may fit at once. Three rather than six on purpose: each estimator
-#: is already using BLAS threads underneath, so six concurrent fits on a four-core
-#: laptop oversubscribe the machine and the wall clock gets *worse*. Raise it where
-#: there are cores to spare; the UI reads the measured overlap, not this number, so a
-#: change here cannot make the interface claim a parallelism that did not happen.
+#: How many families a worker fits at once — Celery's ``worker_concurrency``. Three
+#: rather than six on purpose: each estimator is already using BLAS threads underneath,
+#: so six concurrent fits on a four-core box oversubscribe it and the wall clock gets
+#: *worse*. Raise it where there are cores to spare, or run more worker processes; the
+#: UI reads the measured overlap, not this number, so a change here cannot make the
+#: interface claim a parallelism that did not happen.
 TRAINING_CONCURRENCY = _int("TRAINING_CONCURRENCY", 3)
 
-#: Where Celery puts the work. Redis is what the deployment uses. A machine with no
-#: Redis can run the whole thing on the filesystem transport instead —
+#: Where Celery puts the work. Training only happens on the workers, so this is now a
+#: hard dependency rather than an option: with no broker reachable there is no training,
+#: and :func:`app.services.training_job.dispatch` says so instead of hanging. Redis is
+#: what the deployment uses. A machine with no Redis can run the whole thing on the
+#: filesystem transport instead —
 #: ``filesystem://`` with ``MLBENCHX_BROKER_FOLDER`` — which needs nothing installed and
 #: is how this path is exercised locally.
 BROKER_URL = _str("BROKER_URL", "redis://localhost:6379/0")
 
 #: Where results come back. A chord needs a result backend that can hold the group, so
-#: this cannot be left unset when the Celery backend is in use.
+#: this cannot be left unset.
 RESULT_BACKEND = _str("RESULT_BACKEND", "redis://localhost:6379/1")
 
 #: Hard ceiling on one family's fit, in seconds. A worker killed at this limit reports a

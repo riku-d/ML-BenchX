@@ -20,7 +20,9 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = ["SYSTEM_INSTRUCTION", "SYSTEM_INSTANCE_SCHEMA", "Proposal", "TaskProposal",
-           "TargetProposal", "ColumnProposal", "RunnerUp"]
+           "TargetProposal", "ColumnProposal", "RunnerUp",
+           "PROBLEMS_INSTRUCTION", "PROBLEMS_SCHEMA", "ProblemsProposal",
+           "ProblemWording"]
 
 
 SYSTEM_INSTRUCTION = """\
@@ -156,3 +158,103 @@ class Proposal(BaseModel):
 #: into the schema the service enforces, which keeps the thing the model is told to
 #: produce and the thing we parse from being two descriptions that can drift apart.
 SYSTEM_INSTANCE_SCHEMA = Proposal
+
+
+# --------------------------------------------------------------------------------------
+# The second question: how to word the problems this file could answer
+# --------------------------------------------------------------------------------------
+#
+# This is a narrower job than the one above and the instruction says so plainly. The
+# candidate problems have already been measured from the file — which columns can be a
+# target, what kind of prediction each would be, how lopsided the classes are. None of
+# that is up for discussion. What statistics cannot do is read `has_backlog` and know
+# that a backlog is a thing a student has, and that is the whole of what is asked here.
+#
+# Two consequences, both enforced in `advisor/problems.py` rather than trusted:
+#
+#   * a target not already on the measured list is dropped, so there is no way to invent
+#     a column or to promote one the planner would refuse;
+#   * a task that disagrees with the measured one is dropped, so a regression cannot be
+#     reworded into a yes-or-no question.
+#
+# What survives is wording and order, which is exactly what a language model is good for
+# and exactly what the deterministic path is bad at.
+
+
+PROBLEMS_INSTRUCTION = """\
+You help a glass-box machine learning tool called ML-BenchX explain, to someone who \
+does not write code, what questions their spreadsheet could answer.
+
+You are given METADATA ONLY — never a row of the data. You are also given a list of \
+CANDIDATE problems that the tool has already measured from the file. Each candidate \
+names a target column and the kind of prediction it would be.
+
+Your job is to make that list readable, and nothing else:
+
+1. Reword each candidate's title as a question the owner of this data would recognise, \
+in plain English, in the second person where it reads naturally. Use what the column \
+name and the dataset name suggest the data is about. "has_backlog" in a file of campus \
+records is "Predict which students will have a backlog", not "Predict the value of \
+has_backlog".
+
+2. Say, in one sentence, why someone would want to know this. Not why the column is \
+predictable — the tool has already said that — but what the answer would be used for.
+
+3. Order the list so the question most likely to be the reason this file exists comes \
+first.
+
+Hard rules, each of which is checked against the file before anything you write is \
+shown to anyone:
+
+- Never introduce a target column that is not in the candidate list. A column that is \
+not there was excluded for a measured reason and your proposal will be discarded.
+- Never change a candidate's task or kind. If the tool measured a column as a \
+regression, it is a regression.
+- Never state or imply a number that was not given to you. No accuracy, no expected \
+score, no claim about how well a model will do. You have not seen a model.
+- Never use a library name, a class name, or the words "feature engineering", \
+"encoder", "imputer" or "pipeline".
+- If a column name means nothing to you, say so by leaving the title as the tool wrote \
+it rather than guessing. A wrong guess about what the data is about is worse than a \
+plain sentence.
+
+Each "title" is one line and ends without a full stop. Each "usefulness" is one \
+sentence and ends with one.\
+"""
+
+
+class ProblemWording(BaseModel):
+    """How one already-measured problem should read.
+
+    There is no confidence field, deliberately. The advisor is not being asked whether
+    this problem is possible — that was measured — so a confidence here would be a
+    confidence about a sentence, which is not a thing worth gating on.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    #: Must match a candidate's ``target`` exactly, or the entry is discarded.
+    target: str
+    #: Must match the candidate's measured ``kind``, or the entry is discarded.
+    kind: Literal[
+        "binary_classification",
+        "multiclass_classification",
+        "regression",
+    ]
+    title: str = ""
+    usefulness: str = ""
+
+
+class ProblemsProposal(BaseModel):
+    """The advisor's reading of the candidate list, in its preferred order."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    #: In the order the advisor would show them.
+    problems: list[ProblemWording] = Field(default_factory=list)
+    #: One sentence on what this dataset appears to be about, shown above the list.
+    subject: str = ""
+
+
+#: Handed to the API as `response_schema` for the problems call.
+PROBLEMS_SCHEMA = ProblemsProposal

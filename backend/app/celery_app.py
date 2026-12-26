@@ -1,9 +1,8 @@
 """The Celery application.
 
-Imported by the workers and, lazily, by the API when the Celery backend is in use. It
-is deliberately thin: it configures a broker and a serializer and nothing else, because
-everything a task actually does lives in :mod:`app.services.training_job`, where both
-executors can reach it.
+Imported by the workers, and lazily by the API when it dispatches. It is deliberately
+thin: it configures a broker and a serializer and nothing else, because everything a
+task actually does lives in :mod:`app.services.training_job`.
 
 **The serializer is JSON, not pickle.** Celery's pickle serializer would let a task
 accept a fitted estimator directly and save the trip through storage that
@@ -22,9 +21,9 @@ transport, which needs nothing installed::
     .venv/bin/celery -A app.celery_app.celery worker --concurrency=3 --loglevel=info
 
 That is a development convenience, not a recommendation: the filesystem transport polls
-directories and has no redelivery guarantees worth the name. It is in here because being
-able to *run* the parallel path on any machine is worth more than keeping the
-configuration tidy.
+directories and has no redelivery guarantees worth the name. It matters more than it did
+when there was a thread executor to fall back on, because now a developer with no broker
+has no way to train at all.
 """
 
 from __future__ import annotations
@@ -71,7 +70,6 @@ celery.conf.update(
     task_serializer="json",
     result_serializer="json",
     accept_content=["json"],
-    broker_transport_options=_transport_options(),
     result_expires=3600,
     # A fit that will not end must not hold a worker for ever. The family is reported as
     # a timeout and the other five still produce a leaderboard.
@@ -85,6 +83,39 @@ celery.conf.update(
     worker_concurrency=TRAINING_CONCURRENCY,
     task_routes={"mlbenchx.*": {"queue": "training"}},
     task_default_queue="training",
+    # Bounded, and short. Celery's default publish policy retries three times with a
+    # growing interval and, on a broker that is simply down, each attempt waits out its
+    # own connection timeout first — so an API request that should have returned in
+    # milliseconds instead hangs long enough to read as the application having frozen.
+    # Failing in under a second lets `dispatch` say "the queue could not be reached",
+    # which is both true and actionable. A broker that is up but momentarily busy is
+    # still covered: three tries is plenty for that, and it is not the case worth
+    # tuning for.
+    broker_transport_options={**_transport_options(), "socket_timeout": 3},
+    broker_connection_timeout=3,
+    task_publish_retry_policy={
+        "max_retries": 2,
+        "interval_start": 0,
+        "interval_step": 0.2,
+        "interval_max": 0.5,
+    },
+    # The *result store*, which is a separate connection from the broker and the one
+    # that actually hangs. A chord has to save its group before any task is published,
+    # so a dead result store fails first — and Celery's default policy there is twenty
+    # reconnects, which measured 19.2 seconds before raising. The request is supposed to
+    # return in milliseconds; nineteen seconds of silence is indistinguishable from a
+    # hung server. Two tries, then say so.
+    result_backend_transport_options={
+        "retry_policy": {
+            "max_retries": 2,
+            "interval_start": 0,
+            "interval_step": 0.2,
+            "interval_max": 0.5,
+        },
+    },
+    redis_socket_connect_timeout=2,
+    redis_socket_timeout=2,
+    redis_retry_on_timeout=False,
 )
 
 # Importing for the side effect of registering the tasks. Without this a worker started

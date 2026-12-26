@@ -39,6 +39,7 @@ from app.db import Run
 from app.services import explainability, training
 from app.services.families import label as family_label
 from app.services.planning import ARTIFACT_NAMES, artifact_key
+from app.services import reuse
 from app.storage import get_storage
 
 __all__ = [
@@ -172,6 +173,13 @@ def persist_results(
     # written back.
     run.artifacts = {**(run.artifacts or {}), **written}
     session.add(run)
+
+    # Stage 8's memory is filled here, in the one function both executors go through,
+    # for the same reason the artifacts are written here: a second place that remembered
+    # a result would be a second chance to remember a different one. `remember` decides
+    # for itself whether this experiment is worth storing — a run whose families all
+    # failed is not — and says so by returning None.
+    reuse.remember(session, run, payload, explanation, report.duration_ms)
 
     return payload
 

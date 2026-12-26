@@ -158,8 +158,13 @@ def test_a_dataset_goes_from_upload_to_leaderboard(client, fixture, goal) -> Non
     assert split["train_rows"] + split["test_rows"] <= dataset["n_rows"]
 
     # --- training ----------------------------------------------------------------------
+    # `force`, because everything below asserts that fitting *happened*: six score
+    # events, a fit window, a measured overlap. Without it this test is order-dependent
+    # — another file training the same fixture for the same target first would fill
+    # Stage 8's cache, and this run would be served from the database with no fits to
+    # observe. It passed only because the alphabet happened to put this file first.
     job = client.post(
-        f"/api/runs/{run['id']}/training-jobs", json={"backend": "threads"}
+        f"/api/runs/{run['id']}/training-jobs", json={"force": True}
     ).json()
     assert client.get(f"/api/training-jobs/{job['id']}").status_code == 200
     assert _wait(client, job["id"])["status"] == "succeeded"

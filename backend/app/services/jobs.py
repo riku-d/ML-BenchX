@@ -71,7 +71,10 @@ def _iso(moment: datetime | None) -> str | None:
 #: :data:`app.progress.PREPROCESS_PHASES` because they describe different work; they
 #: share the event *shape* so one renderer can read both.
 TRAIN_PHASES: frozenset[str] = frozenset(
-    {"job", "queued", "fit", "score", "baseline", "assemble", "explain"}
+    # `reuse` is a phase of its own rather than a kind of `assemble`, because it is the
+    # one phase that reports work *not* happening. A reader scanning the narration for
+    # why a job finished in 40 ms should find a line that says so.
+    {"job", "queued", "fit", "score", "baseline", "assemble", "explain", "reuse"}
 )
 
 #: How many scratch objects one job may leave behind: an estimator and a background

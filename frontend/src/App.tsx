@@ -10,6 +10,7 @@
 
 import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { Landing } from "./landing/Landing";
+import { ProblemChoice } from "./workspace/ProblemChoice";
 import { UploadScreen } from "./workspace/UploadScreen";
 import { Workspace } from "./workspace/Workspace";
 import { parseViewMode, storeViewMode, type ViewMode } from "./explain/viewMode";
@@ -41,6 +42,10 @@ const CodeWindow = lazy(() =>
 type Route =
   | { screen: "landing" }
   | { screen: "upload" }
+  /** Choosing what to predict, between the upload and the plan. `filename` is carried
+   *  rather than refetched: the upload just returned it, and a reload simply loses a
+   *  caption rather than the screen. */
+  | { screen: "problem"; datasetId: string; filename?: string }
   /** `view` is null until the workspace has resolved one — see `resolveViewMode`. */
   | { screen: "workspace"; datasetId: string; view: ViewMode | null }
   | { screen: "plan"; datasetId: string }
@@ -56,6 +61,10 @@ function parseHash(): Route {
   if (hash.startsWith("code/")) {
     const datasetId = hash.slice("code/".length);
     if (datasetId) return { screen: "code", datasetId };
+  }
+  if (hash.startsWith("problem/")) {
+    const datasetId = hash.slice("problem/".length);
+    if (datasetId) return { screen: "problem", datasetId };
   }
   if (hash.startsWith("workspace/")) {
     // `workspace/{id}?view=explain`. The id is read off the front rather than by
@@ -73,6 +82,7 @@ function parseHash(): Route {
 
 function toHash(route: Route): string {
   if (route.screen === "plan") return `#/plan/${route.datasetId}`;
+  if (route.screen === "problem") return `#/problem/${route.datasetId}`;
   if (route.screen === "code") return `#/code/${route.datasetId}`;
   if (route.screen === "workspace") {
     const query = route.view ? `?view=${route.view}` : "";
@@ -158,10 +168,24 @@ export default function App() {
     );
   }
 
+  if (route.screen === "problem") {
+    return (
+      <ProblemChoice
+        key={route.datasetId}
+        datasetId={route.datasetId}
+        filename={route.filename}
+        onChosen={() => go({ screen: "plan", datasetId: route.datasetId })}
+        onBack={() => go({ screen: "upload" })}
+      />
+    );
+  }
+
   if (route.screen === "upload") {
     return (
       <UploadScreen
-        onReady={(dataset) => go({ screen: "workspace", datasetId: dataset.id, view: null })}
+        onReady={(dataset) =>
+          go({ screen: "problem", datasetId: dataset.id, filename: dataset.filename })
+        }
         onBack={() => go({ screen: "landing" })}
       />
     );

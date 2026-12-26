@@ -63,3 +63,25 @@ def clean_db():
     yield
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
+
+
+@pytest.fixture(autouse=True)
+def eager_celery(monkeypatch):
+    """Run every chord in this process, synchronously, for the whole suite.
+
+    Autouse, and here rather than in one test file, because training is now Celery's
+    alone: any test that reaches :func:`app.services.training_job.dispatch` would
+    otherwise try to publish to a broker, and the suite is specified to need nothing
+    installed. Eager mode exercises the task graph, the chord's shape and the arguments
+    it carries; it does not exercise a broker, and nothing here claims it does. The real
+    thing is run against worker processes by hand.
+
+    One honest consequence: eagerly, the whole chord finishes *inside* the dispatch
+    call, so a job is already succeeded when the POST returns. A test that wants to see
+    a job mid-flight cannot get one this way, and says so rather than pretending.
+    """
+    from app.celery_app import celery
+
+    monkeypatch.setattr(celery.conf, "task_always_eager", True, raising=False)
+    monkeypatch.setattr(celery.conf, "task_eager_propagates", True, raising=False)
+    return celery
